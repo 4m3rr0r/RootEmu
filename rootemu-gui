@@ -1226,14 +1226,14 @@ class RootEmuWindow(Adw.ApplicationWindow):
         dlg.set_application_name("RootEmu")
         dlg.set_application_icon("rootemu")
         dlg.set_version(VERSION)
-        dlg.set_developer_name("RootEmu Contributors")
+        dlg.set_developer_name("4m3rr0r")
         dlg.set_comments(
             "Lightweight, rootable Android emulator manager for bug hunters and "
             "Android developers. Wraps the official Android SDK, Emulator (QEMU/KVM) "
             "and ADB with quick-boot snapshots and a graphical device manager."
         )
-        dlg.set_website("https://github.com/rootemu/rootemu")
-        dlg.set_copyright("© 2026 RootEmu Contributors")
+        dlg.set_website("https://github.com/4m3rr0r/RootEmu")
+        dlg.set_copyright("© 2026 4m3rr0r")
         dlg.set_license_type(Gtk.License.MIT_X11)
         dlg.present(self)
 

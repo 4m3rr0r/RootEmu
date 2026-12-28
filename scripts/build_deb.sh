@@ -43,7 +43,7 @@ install -Dm644 "$ROOT/LICENSE" "$STAGE/usr/share/doc/rootemu/LICENSE"
     printf 'rootemu (%s) unstable; urgency=medium\n\n' "$VERSION"
     printf '  * Release %s: graphical Device Manager (GTK4 / libadwaita), setup, AVD manager,\n' "$VERSION"
     printf '    quick-boot snapshots, root/rw helpers, desktop shortcuts, SDK manager and doctor.\n\n'
-    printf ' -- RootEmu Maintainers <rootemu@localhost>  %s\n' \
+    printf ' -- 4m3rr0r <4m3rr0r@users.noreply.github.com>  %s\n' \
         "$(LC_ALL=C date -R -d '2026-12-28')"
 } | gzip -9n > "$STAGE/usr/share/doc/rootemu/changelog.Debian.gz"
 chmod 644 "$STAGE/usr/share/doc/rootemu/changelog.Debian.gz"
@@ -66,8 +66,8 @@ Recommends: vulkan-tools, scrcpy
 Suggests: adb, frida-tools, mitmproxy, burpsuite
 Conflicts: fastdroid
 Replaces: fastdroid
-Maintainer: RootEmu Maintainers <rootemu@localhost>
-Homepage: https://github.com/rootemu/rootemu
+Maintainer: 4m3rr0r <4m3rr0r@users.noreply.github.com>
+Homepage: https://github.com/4m3rr0r/RootEmu
 Description: graphical rootable Android emulator manager
  RootEmu wraps the official Android SDK command-line tools, Android
  Emulator and ADB in a lightweight graphical device manager (GTK4 /
