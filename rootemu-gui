@@ -1,0 +1,1389 @@
+#!/usr/bin/env python3
+"""
+RootEmu GUI — a GTK4 / libadwaita graphical device manager for the
+RootEmu Android emulator toolchain.
+
+Everything the CLI can do is available with clicks:
+  * Devices:   start (quick boot / cold / headless), stop, adb root,
+               remount /system read-write, wipe, delete, create new AVDs
+  * Snapshots: list, save, load live, delete, boot from snapshot
+  * SDK:       list installed packages, install, update, accept licenses
+  * Diagnostics: environment summary + `rootemu doctor`
+  * Activity:  live command output
+
+It drives the `rootemu` CLI under the hood, so both share the same config
+(~/.config/rootemu/config.json) and Android SDK / AVD directories.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+
+APP_ID = "com.rootemu.Manager"
+FALLBACK_VERSION = "1.4.0"
+
+
+# --------------------------------------------------------------------------- #
+# Locate and load the rootemu CLI module (shared config / helper functions)
+# --------------------------------------------------------------------------- #
+def find_cli_path() -> Path | None:
+    candidates: list[Path] = []
+    env = os.environ.get("ROOTEMU_CLI")
+    if env:
+        candidates.append(Path(env))
+    here = Path(__file__).resolve().parent
+    candidates += [here / "rootemu", Path("/usr/bin/rootemu"), Path("/usr/local/bin/rootemu")]
+    found = shutil.which("rootemu")
+    if found:
+        candidates.append(Path(found))
+    for c in candidates:
+        try:
+            if c.exists() and c.is_file():
+                return c
+        except OSError:
+            continue
+    return None
+
+
+CLI_PATH = find_cli_path()
+
+
+def load_cli_module():
+    if CLI_PATH is None:
+        return None
+    try:
+        loader = SourceFileLoader("rootemu_cli", str(CLI_PATH))
+        spec = importlib.util.spec_from_loader("rootemu_cli", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+    except Exception as exc:  # pragma: no cover
+        print(f"[rootemu-gui] could not load CLI module: {exc}", file=sys.stderr)
+        return None
+
+
+cli = load_cli_module()
+VERSION = getattr(cli, "VERSION", FALLBACK_VERSION) if cli else FALLBACK_VERSION
+
+
+# --------------------------------------------------------------------------- #
+# CSS
+# --------------------------------------------------------------------------- #
+CSS = """
+.page-title {
+    font-size: 24px;
+    font-weight: 800;
+    letter-spacing: -0.5px;
+}
+.page-subtitle {
+    font-size: 13px;
+    opacity: 0.62;
+}
+.section-title {
+    font-size: 15px;
+    font-weight: 800;
+}
+.device-name {
+    font-size: 19px;
+    font-weight: 800;
+}
+.meta {
+    font-size: 12.5px;
+    opacity: 0.68;
+}
+.badge {
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 11px;
+    font-weight: 700;
+}
+.badge-ok   { background: @success_bg_color;   color: @success_fg_color; }
+.badge-warn { background: @warning_bg_color;   color: @warning_fg_color; }
+.badge-err  { background: @error_bg_color;     color: @error_fg_color; }
+.badge-neutral { background: alpha(@window_fg_color, 0.10); }
+.fd-card {
+    background: @card_bg_color;
+    border-radius: 14px;
+    box-shadow: 0 1px 2px alpha(black, 0.10), 0 0 0 1px alpha(@window_fg_color, 0.08);
+}
+.fd-sidebar {
+    background: alpha(@window_fg_color, 0.035);
+}
+.mono-view {
+    font-family: "DejaVu Sans Mono", "Liberation Mono", monospace;
+    font-size: 12px;
+}
+.nav-sub {
+    font-size: 11px;
+    opacity: 0.55;
+}
+"""
+
+
+def install_css() -> None:
+    provider = Gtk.CssProvider()
+    try:
+        provider.load_from_data(CSS)
+    except Exception as exc:  # pragma: no cover
+        print(f"[rootemu-gui] CSS parse warning: {exc}", file=sys.stderr)
+        return
+    display = Gdk.Display.get_default()
+    if display is not None:
+        Gtk.StyleContext.add_provider_for_display(
+            display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Small widget helpers
+# --------------------------------------------------------------------------- #
+def clear_container(widget: Gtk.Widget) -> None:
+    child = widget.get_first_child()
+    while child is not None:
+        nxt = child.get_next_sibling()
+        widget.remove(child)
+        child = nxt
+
+
+def label(text: str, css: str | None = None, *, xalign: float = 0.0,
+          wrap: bool = False, selectable: bool = False,
+          hexpand: bool = False) -> Gtk.Label:
+    lbl = Gtk.Label(label=text)
+    if css:
+        for cls in css.split():
+            lbl.add_css_class(cls)
+    lbl.set_xalign(xalign)
+    if wrap:
+        lbl.set_wrap(True)
+        lbl.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    if selectable:
+        lbl.set_selectable(True)
+    if hexpand:
+        lbl.set_hexpand(True)
+    return lbl
+
+
+def badge(text: str, kind: str = "neutral") -> Gtk.Label:
+    lbl = Gtk.Label(label=text)
+    lbl.add_css_class("badge")
+    lbl.add_css_class(f"badge-{kind}")
+    lbl.set_valign(Gtk.Align.CENTER)
+    return lbl
+
+
+def button(text: str, icon: str | None = None, style: str | None = None,
+           on_click=None, tooltip: str | None = None,
+           sensitive: bool = True) -> Gtk.Button:
+    btn = Gtk.Button()
+    if icon:
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        box.append(Gtk.Image.new_from_icon_name(icon))
+        lbl = Gtk.Label(label=text)
+        box.append(lbl)
+        btn.set_child(box)
+    else:
+        btn.set_label(text)
+    if style:
+        btn.add_css_class(style)
+    if tooltip:
+        btn.set_tooltip_text(tooltip)
+    if on_click is not None:
+        btn.connect("clicked", lambda *_: on_click())
+    btn.set_sensitive(sensitive)
+    btn.set_valign(Gtk.Align.CENTER)
+    return btn
+
+
+def icon_button(icon: str, tooltip: str, on_click=None) -> Gtk.Button:
+    btn = Gtk.Button.new_from_icon_name(icon)
+    btn.set_tooltip_text(tooltip)
+    if on_click is not None:
+        btn.connect("clicked", lambda *_: on_click())
+    btn.set_valign(Gtk.Align.CENTER)
+    return btn
+
+
+def make_card(spacing: int = 10) -> tuple[Gtk.Box, Gtk.Box]:
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    card.add_css_class("fd-card")
+    inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing)
+    inner.set_margin_top(16)
+    inner.set_margin_bottom(16)
+    inner.set_margin_start(18)
+    inner.set_margin_end(18)
+    card.append(inner)
+    return card, inner
+
+
+def make_text_view(min_height: int = 220) -> tuple[Gtk.ScrolledWindow, Gtk.TextView]:
+    tv = Gtk.TextView()
+    tv.set_editable(False)
+    tv.set_cursor_visible(False)
+    tv.set_monospace(True)
+    tv.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+    tv.set_left_margin(14)
+    tv.set_right_margin(14)
+    tv.set_top_margin(12)
+    tv.set_bottom_margin(12)
+    tv.add_css_class("mono-view")
+    sw = Gtk.ScrolledWindow()
+    sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    sw.set_hexpand(True)
+    sw.set_vexpand(True)
+    sw.set_min_content_height(min_height)
+    sw.add_css_class("fd-card")
+    sw.set_child(tv)
+    return sw, tv
+
+
+def scroll_to_bottom(sw: Gtk.ScrolledWindow) -> None:
+    adj = sw.get_vadjustment()
+
+    def _do():
+        adj.set_value(adj.get_upper() - adj.get_page_size())
+        return False
+
+    GLib.idle_add(_do)
+
+
+def button_row(*widgets: Gtk.Widget) -> Gtk.Box:
+    """A compact, left-aligned horizontal row of buttons."""
+    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    row.set_halign(Gtk.Align.START)
+    row.set_valign(Gtk.Align.START)
+    for w in widgets:
+        row.append(w)
+    return row
+
+
+# --------------------------------------------------------------------------- #
+# Device profiles offered by the create dialog
+# --------------------------------------------------------------------------- #
+DEVICE_CHOICES = [
+    ("Pixel 10 (pixel_10)", "pixel_10"),
+    ("Pixel 10 Pro (pixel_10_pro)", "pixel_10_pro"),
+    ("Pixel 9 (pixel_9)", "pixel_9"),
+    ("Pixel 9 Pro XL (pixel_9_pro_xl)", "pixel_9_pro_xl"),
+    ("Pixel 9 Pro Fold (pixel_9_pro_fold)", "pixel_9_pro_fold"),
+    ("Pixel 8 (pixel_8)", "pixel_8"),
+    ("Pixel 7 (pixel_7)", "pixel_7"),
+    ("Pixel 6 (pixel_6)", "pixel_6"),
+    ("Pixel 5 (pixel_5)", "pixel_5"),
+    ("Pixel 4 (pixel_4)", "pixel_4"),
+    ("Pixel Tablet (pixel_tablet)", "pixel_tablet"),
+    ("Pixel Fold (pixel_fold)", "pixel_fold"),
+    ("Medium Phone (medium_phone)", "medium_phone"),
+    ("Small Phone (small_phone)", "small_phone"),
+    ("Resizable (resizable)", "resizable"),
+]
+
+IMAGE_CHOICES = [
+    ("google_apis — rootable + Google APIs (recommended)", "google_apis"),
+    ("default — AOSP, rootable, smallest image", "default"),
+    ("google_apis_playstore — Play Store, NOT rootable", "google_apis_playstore"),
+]
+
+DISK_CHOICES = ["4G", "6G", "8G", "12G", "16G", "32G"]
+GPU_CHOICES = [
+    ("host — hardware GPU (fast, needs Vulkan/OpenGL)", "host"),
+    ("swiftshader_indirect — software rendering", "swiftshader_indirect"),
+    ("angle_indirect — ANGLE backend", "angle_indirect"),
+    ("auto — let the emulator choose", "auto"),
+]
+
+
+# --------------------------------------------------------------------------- #
+# Nav sidebar item
+# --------------------------------------------------------------------------- #
+class NavItem:
+    def __init__(self, key: str, title: str, subtitle: str, icon: str):
+        self.key = key
+        self.title = title
+        self.subtitle = subtitle
+        self.icon = icon
+        self.row = Gtk.ListBoxRow()
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        box.set_margin_top(8)
+        box.set_margin_bottom(8)
+        box.set_margin_start(10)
+        box.set_margin_end(10)
+        img = Gtk.Image.new_from_icon_name(icon)
+        img.set_valign(Gtk.Align.CENTER)
+        box.append(img)
+        texts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        texts.set_valign(Gtk.Align.CENTER)
+        texts.set_hexpand(True)
+        texts.append(label(title, xalign=0.0))
+        sub = label(subtitle, "nav-sub", xalign=0.0)
+        texts.append(sub)
+        box.append(texts)
+        self.subtitle_label = sub
+        self.row.set_child(box)
+
+
+# --------------------------------------------------------------------------- #
+# Main window
+# --------------------------------------------------------------------------- #
+class RootEmuWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application, autostart: bool = False):
+        super().__init__(application=app)
+        self.autostart = autostart
+        self.window = self
+        self.set_title("RootEmu")
+        self.set_default_size(1180, 800)
+        self.set_size_request(920, 600)
+
+        self.busy = False
+        self.refresh_running = False
+        self.data: dict = {"cfg": {}, "sdk_ok": False, "avds": [], "running": {}, "snaps": {}}
+        self.writable_state: dict[str, bool] = {}
+        self.snap_avds: list[str] = []
+        self.sdk_loaded = False
+        self.doctor_loaded = False
+        self._navigating = False
+        self.nav_items: dict[str, NavItem] = {}
+
+        self._build_ui()
+        self.refresh_async()
+
+        if autostart:
+            GLib.timeout_add(700, self._autostart_once)
+
+    # ------------------------------------------------------------------ UI --
+    def _build_ui(self) -> None:
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        self.title_widget = Adw.WindowTitle(title="RootEmu", subtitle="Loading devices …")
+        header.set_title_widget(self.title_widget)
+
+        self.spinner = Gtk.Spinner()
+        self.spinner.set_visible(False)
+        header.pack_start(self.spinner)
+
+        refresh_btn = icon_button("view-refresh-symbolic", "Refresh devices and snapshots",
+                                  self.refresh_async)
+        header.pack_end(refresh_btn)
+
+        menu_btn = Gtk.MenuButton()
+        menu_btn.set_icon_name("open-menu-symbolic")
+        menu_btn.set_tooltip_text("Main menu")
+        menu = Gio.Menu()
+        menu.append("New Virtual Device", "win.new-device")
+        menu.append("Run Setup / Repair", "win.run-setup")
+        menu.append("About RootEmu", "win.about")
+        menu_btn.set_menu_model(menu)
+        header.pack_end(menu_btn)
+        toolbar.add_top_bar(header)
+
+        for name, cb in (("new-device", self.open_new_device_dialog),
+                         ("run-setup", self.run_setup),
+                         ("about", self.open_about)):
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", lambda _a, _p, fn=cb: fn())
+            self.add_action(act)
+
+        main = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        main.set_hexpand(True)
+        main.set_vexpand(True)
+
+        # sidebar
+        sidebar = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        sidebar.add_css_class("fd-sidebar")
+        sidebar.set_size_request(224, -1)
+        self.nav_list = Gtk.ListBox()
+        self.nav_list.add_css_class("navigation-sidebar")
+        self.nav_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.nav_list.set_margin_top(12)
+        self.nav_list.set_margin_bottom(12)
+        self.nav_list.set_margin_start(10)
+        self.nav_list.set_margin_end(10)
+        for key, title, sub, icon in (
+            ("devices", "Devices", "AVDs & emulators", "phone-symbolic"),
+            ("snapshots", "Snapshots", "Quick-boot states", "view-list-symbolic"),
+            ("sdk", "SDK Packages", "Images & tools", "package-x-generic-symbolic"),
+            ("diagnostics", "Diagnostics", "KVM, GPU & doctor", "preferences-system-symbolic"),
+            ("activity", "Activity", "Command output", "utilities-terminal-symbolic"),
+        ):
+            item = NavItem(key, title, sub, icon)
+            self.nav_items[key] = item
+            self.nav_list.append(item.row)
+        self.nav_list.connect("row-selected", self._on_nav_selected)
+        sidebar.append(self.nav_list)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(120)
+        self.stack.set_hexpand(True)
+        self.stack.set_vexpand(True)
+
+        self.stack.add_named(self._build_devices_page(), "devices")
+        self.stack.add_named(self._build_snapshots_page(), "snapshots")
+        self.stack.add_named(self._build_sdk_page(), "sdk")
+        self.stack.add_named(self._build_diagnostics_page(), "diagnostics")
+        self.stack.add_named(self._build_activity_page(), "activity")
+
+        main.append(sidebar)
+        main.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        main.append(self.stack)
+        toolbar.set_content(main)
+
+        self.toasts = Adw.ToastOverlay()
+        self.toasts.set_child(toolbar)
+        self.set_content(self.toasts)
+
+        self._select_nav("devices")
+
+    def _page_scroller(self) -> tuple[Gtk.ScrolledWindow, Gtk.Box]:
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.set_hexpand(True)
+        sw.set_vexpand(True)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        box.set_margin_top(24)
+        box.set_margin_bottom(28)
+        box.set_margin_start(24)
+        box.set_margin_end(24)
+        sw.set_child(box)
+        return sw, box
+
+    # -------------------------------------------------------------- Devices --
+    def _build_devices_page(self) -> Gtk.Widget:
+        page, box = self._page_scroller()
+
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        titles.set_hexpand(True)
+        titles.append(label("Devices", "page-title"))
+        titles.append(label("Rooted Android emulators — quick-boot snapshots, hardware KVM + GPU acceleration.",
+                            "page-subtitle", wrap=True))
+        head.append(titles)
+        new_btn = button("New Device", "list-add-symbolic", "suggested-action",
+                         self.open_new_device_dialog)
+        head.append(new_btn)
+        box.append(head)
+
+        self.devices_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.devices_box.set_hexpand(True)
+        box.append(self.devices_box)
+
+        self.setup_page = Adw.StatusPage()
+        self.setup_page.set_icon_name("system-software-install-symbolic")
+        self.setup_page.set_title("RootEmu is not set up yet")
+        self.setup_page.set_description(
+            "Install the Android SDK, platform-tools, emulator, Android 17 system image "
+            "and a rooted virtual device. An existing SDK is detected automatically."
+        )
+        setup_btn = button("Run Automatic Setup", "system-software-install-symbolic",
+                           "suggested-action", self.run_setup)
+        setup_btn.set_halign(Gtk.Align.CENTER)
+        self.setup_page.set_child(setup_btn)
+        self.setup_page.set_visible(False)
+        box.append(self.setup_page)
+
+        return page
+
+    def _build_device_card(self, a: dict) -> Gtk.Widget:
+        name = a["name"]
+        serial = a.get("serial")
+        running = bool(serial)
+        card, inner = make_card(10)
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        top.append(label(name, "device-name"))
+        if running:
+            top.append(badge(f"Running · {serial}", "ok"))
+        else:
+            top.append(badge("Stopped", "neutral"))
+        if a["rootable"]:
+            top.append(badge("rootable", "ok"))
+        else:
+            top.append(badge("signed build — no adb root", "warn"))
+        top.append(badge(f"Android {a['api']}", "neutral"))
+        if running and not a["rootable"]:
+            pass
+        inner.append(top)
+
+        meta = (f"{a['tag']}/{a['abi']}  ·  device {a['device']}  ·  {a['ram']} MB RAM  ·  "
+                f"{a['cores']} cores  ·  {a['lcd']}  ·  {a['size_mb']} MB on disk")
+        inner.append(label(meta, "meta", wrap=True))
+
+        actions = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        if running:
+            actions.append(button_row(
+                button("Stop", "media-playback-stop-symbolic", None,
+                       lambda n=name: self.run_cli(["stop", n], label=f"Stop {n}"),
+                       tooltip="Clean shutdown (saves the quick-boot snapshot)"),
+                button("adb root", "emblem-system-symbolic", None,
+                       lambda n=name: self.run_cli(["root", n], label=f"adb root {n}"),
+                       tooltip="Restart adbd as root on userdebug images"),
+                button("Remount /system rw", "drive-harddisk-symbolic", None,
+                       lambda n=name: self.run_cli(["rw", n], label=f"Remount /system rw {n}"),
+                       tooltip="Make /system writable (needed for system CA certs, hosts, system apps)"),
+            ))
+            actions.append(button_row(
+                button("Wipe data", "user-trash-symbolic", "flat",
+                       lambda n=name: self._confirm_wipe(n),
+                       tooltip="Factory reset (stop the device first)"),
+                button("Delete", "user-trash-symbolic", "flat destructive-action",
+                       lambda n=name: self._confirm_delete(n),
+                       tooltip="Delete this AVD (stop it first)", sensitive=False),
+            ))
+        else:
+            actions.append(button_row(
+                button("Start", "media-playback-start-symbolic", "suggested-action",
+                       lambda n=name: self.start_avd(n),
+                       tooltip="Quick boot (restores the saved snapshot)"),
+                button("Cold boot", "view-refresh-symbolic", None,
+                       lambda n=name: self.start_avd(n, cold=True),
+                       tooltip="Full clean boot, ignoring snapshots"),
+                button("Headless", "utilities-terminal-symbolic", None,
+                       lambda n=name: self.start_avd(n, headless=True),
+                       tooltip="Run without a window (software GPU)"),
+            ))
+            writable_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            writable_box.set_valign(Gtk.Align.CENTER)
+            writable_box.append(label("Writable /system"))
+            writable_box.set_tooltip_text(
+                "Keep on for app root (su, Root Checker) and /system remounts. "
+                "Rootable AVDs need the writable-system overlay.")
+            sw = Gtk.Switch()
+            sw.set_valign(Gtk.Align.CENTER)
+            sw.set_active(self.writable_state.get(name, True))
+            sw.set_tooltip_text(
+                "Start with -writable-system. Required for app root (su / Root Checker) "
+                "and remounting /system read-write.")
+            sw.connect("state-set", self._on_writable_toggle, name)
+            writable_box.append(sw)
+            actions.append(button_row(
+                writable_box,
+                button("Wipe data", "user-trash-symbolic", "flat",
+                       lambda n=name: self._confirm_wipe(n),
+                       tooltip="Factory reset: delete user data and snapshots"),
+                button("Delete", "user-trash-symbolic", "flat destructive-action",
+                       lambda n=name: self._confirm_delete(n),
+                       tooltip="Delete this AVD"),
+            ))
+        inner.append(actions)
+        return card
+
+    def _on_writable_toggle(self, switch: Gtk.Switch, state: bool, name: str) -> bool:
+        self.writable_state[name] = bool(state)
+        return False
+
+    def _build_devices(self) -> None:
+        clear_container(self.devices_box)
+        data = self.data
+        if not data.get("sdk_ok"):
+            self.setup_page.set_visible(True)
+            self.devices_box.append(self.setup_page)
+            return
+        self.setup_page.set_visible(False)
+        avds = data.get("avds", [])
+        if not avds:
+            page = Adw.StatusPage()
+            page.set_icon_name("phone-symbolic")
+            page.set_title("No virtual devices yet")
+            page.set_description(
+                "Create an Android virtual device (AVD) to get started. "
+                "The Android 17 system image is already installed."
+            )
+            create_btn = button("Create Virtual Device", "list-add-symbolic",
+                                "suggested-action", self.open_new_device_dialog)
+            create_btn.set_halign(Gtk.Align.CENTER)
+            page.set_child(create_btn)
+            self.devices_box.append(page)
+            return
+        for a in avds:
+            self.devices_box.append(self._build_device_card(a))
+
+    # ------------------------------------------------------------ Snapshots --
+    def _build_snapshots_page(self) -> Gtk.Widget:
+        page, box = self._page_scroller()
+        box.append(label("Snapshots", "page-title"))
+        box.append(label(
+            "Save and restore the full VM state (RAM, disk and device configuration) — "
+            "quick-boot snapshots like Android Studio's Snapshots panel.",
+            "page-subtitle", wrap=True))
+
+        ctrl_card, ctrl = make_card(10)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row.append(label("Device"))
+        self.snap_dropdown = Gtk.DropDown.new_from_strings([])
+        self.snap_dropdown.set_hexpand(True)
+        self.snap_dropdown.connect("notify::selected", self._on_snap_avd_changed)
+        row.append(self.snap_dropdown)
+        row.append(icon_button("view-refresh-symbolic", "Refresh snapshots", self.refresh_async))
+        self.snap_save_btn = button("Save Snapshot", "document-save-symbolic", "suggested-action",
+                                    self._on_save_snapshot,
+                                    tooltip="Save the current state of the running device")
+        row.append(self.snap_save_btn)
+        ctrl.append(row)
+        self.snap_hint = label("", "meta", wrap=True)
+        ctrl.append(self.snap_hint)
+        box.append(ctrl_card)
+
+        self.snaps_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        box.append(self.snaps_box)
+        return page
+
+    def _selected_snap_avd(self) -> str | None:
+        avds = self.snap_avds
+        if not avds:
+            return None
+        idx = self.snap_dropdown.get_selected()
+        if idx == Gtk.INVALID_LIST_POSITION or idx < 0 or idx >= len(avds):
+            return None
+        return avds[idx]
+
+    def _on_snap_avd_changed(self, *_args) -> None:
+        self._build_snapshots()
+
+    def _rebuild_snapshot_dropdown(self) -> None:
+        avds = [a["name"] for a in self.data.get("avds", [])]
+        prev = self._selected_snap_avd()
+        if avds == self.snap_avds:
+            # still re-select if the item disappeared or nothing is selected
+            if not avds:
+                self._build_snapshots()
+            return
+        self.snap_avds = avds
+        self.snap_dropdown.set_model(Gtk.StringList.new(avds))
+        if avds:
+            default = (self.data.get("cfg") or {}).get("default_avd")
+            idx = 0
+            if prev in avds:
+                idx = avds.index(prev)
+            elif default in avds:
+                idx = avds.index(default)
+            self.snap_dropdown.set_selected(idx)
+        self._build_snapshots()
+
+    def _build_snapshots(self) -> None:
+        clear_container(self.snaps_box)
+        name = self._selected_snap_avd()
+        running = self.data.get("running", {})
+        if not name:
+            msg = label("No virtual devices yet. Create one in the Devices page first.", "meta")
+            self.snaps_box.append(msg)
+            self.snap_save_btn.set_sensitive(False)
+            self.snap_hint.set_label("")
+            return
+        is_running = name in running
+        self.snap_save_btn.set_sensitive(is_running)
+        if is_running:
+            self.snap_hint.set_label(
+                f"'{name}' is running on {running[name]}. Loaded snapshots restore in a few seconds; "
+                "save one before risky changes.")
+        else:
+            self.snap_hint.set_label(
+                f"'{name}' is stopped. You can boot it from a snapshot below, or start it and save a new snapshot.")
+        snaps = self.data.get("snaps", {}).get(name, [])
+        if not snaps:
+            self.snaps_box.append(label(
+                "No snapshots yet. Start the device, then use “Save Snapshot”." if not is_running
+                else "No snapshots yet. Use “Save Snapshot” above to capture the current state.",
+                "meta", wrap=True))
+            return
+        for s in snaps:
+            sid = s["id"]
+            on_disk = s.get("on_disk", False)
+            card, inner = make_card(8)
+            top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            top.append(label(sid, "section-title"))
+            if sid in ("default_boot", "default-boot"):
+                top.append(badge("default · quick boot", "ok"))
+            if s.get("size"):
+                top.append(badge(s["size"], "neutral"))
+            inner.append(top)
+            if s.get("date"):
+                inner.append(label(s["date"], "meta"))
+            if is_running:
+                act_row = button_row(
+                    button("Load", "media-playback-start-symbolic", "suggested-action",
+                           lambda n=name, x=sid: self._load_snapshot(n, x),
+                           tooltip="Restore the running device to this snapshot"),
+                    button("Delete", "user-trash-symbolic", "flat destructive-action",
+                           lambda n=name, x=sid: self._confirm_delete_snapshot(n, x),
+                           tooltip="Delete this snapshot from disk"),
+                )
+            else:
+                act_row = button_row(
+                    button("Boot with this snapshot", "media-playback-start-symbolic",
+                           "suggested-action",
+                           lambda n=name, x=sid: self.start_avd(n, snapshot=x),
+                           tooltip="Start the emulator restoring this snapshot"),
+                    button("Delete", "user-trash-symbolic", "flat destructive-action",
+                           lambda n=name, x=sid: self._confirm_delete_snapshot(n, x),
+                           tooltip="Delete this snapshot from disk"),
+                )
+            inner.append(act_row)
+            if on_disk:
+                inner.append(label("Stored on disk · boot the device with this snapshot or delete it.",
+                                   "meta"))
+            self.snaps_box.append(card)
+
+    def _on_save_snapshot(self) -> None:
+        name = self._selected_snap_avd()
+        if not name:
+            self.toast("No device selected")
+            return
+        if name not in self.data.get("running", {}):
+            self.toast(f"Start '{name}' first — snapshots can only be saved while running")
+            return
+        self.prompt_entry(
+            f"Save snapshot of {name}",
+            "Enter a name for the snapshot (letters, digits, '.', '_' and '-').",
+            "clean",
+            "Save",
+            lambda snap: self.run_cli(["snapshot", "save", name, snap],
+                                      label=f"Save snapshot '{snap}' of {name}")
+            if snap else self.toast("Snapshot name cannot be empty"),
+        )
+
+    def _load_snapshot(self, avd: str, snap: str) -> None:
+        self.run_cli(["snapshot", "load", avd, snap], label=f"Load snapshot '{snap}'")
+
+    def _confirm_delete_snapshot(self, avd: str, snap: str) -> None:
+        self.confirm(
+            f"Delete snapshot '{snap}'?",
+            f"The snapshot will be permanently removed from '{avd}'.",
+            "Delete",
+            lambda: self.run_cli(["snapshot", "delete", avd, snap],
+                                 label=f"Delete snapshot '{snap}'"),
+            destructive=True,
+        )
+
+    # ------------------------------------------------------------------ SDK --
+    def _build_sdk_page(self) -> Gtk.Widget:
+        page, box = self._page_scroller()
+        box.append(label("SDK Packages", "page-title"))
+        box.append(label(
+            "Installed Android SDK components and package manager (sdkmanager). "
+            "Aliases: image-37.2, image, emulator, platform-tools, build-tools;36.0.0, platforms;android-37.2.",
+            "page-subtitle", wrap=True))
+
+        actions_card, actions = make_card(10)
+        actions.append(button_row(
+            button("Refresh", "view-refresh-symbolic", None,
+                   self.refresh_sdk_async, tooltip="Reload installed packages"),
+            button("Update platform-tools + emulator", "view-refresh-symbolic", "suggested-action",
+                   lambda: self.run_cli(["sdk", "update"], label="Update SDK packages",
+                                        on_done=self.refresh_sdk_async)),
+            button("Accept licenses", None, None,
+                   lambda: self.run_cli(["sdk", "licenses"], label="Accept SDK licenses")),
+        ))
+        actions.append(button_row(
+            button("Show available Android 37 images", None, None,
+                   lambda: self.run_cli(
+                       ["sdk", "list", "--available", "--filter", "system-images;android-37"],
+                       label="List available Android 37 images")),
+            button("Run Setup / Repair", "system-software-install-symbolic", None,
+                   self.run_setup),
+        ))
+        box.append(actions_card)
+
+        install_card, install = make_card(10)
+        install.append(label("Install a package", "section-title"))
+        row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.sdk_entry = Gtk.Entry()
+        self.sdk_entry.set_placeholder_text("e.g. image-37.2 or platforms;android-37.2")
+        self.sdk_entry.set_hexpand(True)
+        self.sdk_entry.connect("activate", lambda *_: self._on_sdk_install())
+        row2.append(self.sdk_entry)
+        row2.append(button("Install", "list-add-symbolic", "suggested-action", self._on_sdk_install))
+        install.append(row2)
+        box.append(install_card)
+
+        box.append(label("Installed packages", "section-title"))
+        self.sdk_sw, self.sdk_tv = make_text_view(260)
+        box.append(self.sdk_sw)
+        return page
+
+    def _on_sdk_install(self) -> None:
+        pkg = self.sdk_entry.get_text().strip()
+        if not pkg:
+            self.toast("Enter a package name or alias first")
+            return
+        self.run_cli(["sdk", "install", pkg], label=f"Install {pkg}",
+                     on_done=self.refresh_sdk_async)
+
+    def refresh_sdk_async(self) -> None:
+        def apply(text: str) -> None:
+            self.sdk_loaded = True
+            buf = self.sdk_tv.get_buffer()
+            if not text.strip():
+                text = "No installed SDK packages reported."
+            buf.set_text(text.strip() + "\n")
+            scroll_to_bottom(self.sdk_sw)
+
+        self.capture_async(["sdk", "list"], apply)
+
+    # ---------------------------------------------------------- Diagnostics --
+    def _build_diagnostics_page(self) -> Gtk.Widget:
+        page, box = self._page_scroller()
+        box.append(label("Diagnostics", "page-title"))
+        box.append(label(
+            "Environment and readiness checks: KVM virtualisation, Vulkan GPU, Java, RAM, "
+            "SDK tools, emulator acceleration and the system image.",
+            "page-subtitle", wrap=True))
+
+        env_card, env_inner = make_card(8)
+        env_inner.append(label("Environment", "section-title"))
+        self.cfg_rows: dict[str, Adw.ActionRow] = {}
+        for key, title in (("sdk", "SDK root"), ("avd_home", "AVD home"),
+                           ("default_avd", "Default AVD"), ("config", "Config file")):
+            row = Adw.ActionRow(title=title)
+            self.cfg_rows[key] = row
+            env_inner.append(row)
+        box.append(env_card)
+
+        box.append(button_row(
+            button("Run Diagnostics", "view-refresh-symbolic", "suggested-action",
+                   self.refresh_doctor_async),
+            button("Copy Report", "edit-copy-symbolic", None, self._copy_doctor),
+            button("Run Setup / Repair", "system-software-install-symbolic", None,
+                   self.run_setup),
+        ))
+
+        self.doctor_sw, self.doctor_tv = make_text_view(300)
+        box.append(self.doctor_sw)
+        return page
+
+    def refresh_doctor_async(self) -> None:
+        def apply(text: str) -> None:
+            self.doctor_loaded = True
+            buf = self.doctor_tv.get_buffer()
+            buf.set_text((text.strip() or "No diagnostics output.") + "\n")
+            self.doctor_sw.get_vadjustment().set_value(0)
+
+        self.capture_async(["doctor"], apply)
+
+    def _copy_doctor(self) -> None:
+        buf = self.doctor_tv.get_buffer()
+        text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            display.get_clipboard().set(text)
+            self.toast("Diagnostics report copied to clipboard")
+
+    def _update_cfg_rows(self) -> None:
+        cfg = self.data.get("cfg") or {}
+        vals = {
+            "sdk": str(self.data.get("sdk") or cfg.get("sdk_root") or "—"),
+            "avd_home": str(self.data.get("avd_home") or cfg.get("avd_home") or "—"),
+            "default_avd": str(cfg.get("default_avd") or "—"),
+            "config": str(getattr(cli, "CONFIG_FILE", "—")) if cli else "—",
+        }
+        for k, row in self.cfg_rows.items():
+            try:
+                row.set_subtitle(vals[k])
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------- Activity --
+    def _build_activity_page(self) -> Gtk.Widget:
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.set_hexpand(True)
+        sw.set_vexpand(True)
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        outer.set_margin_top(24)
+        outer.set_margin_bottom(24)
+        outer.set_margin_start(24)
+        outer.set_margin_end(24)
+        outer.set_vexpand(True)
+        sw.set_child(outer)
+
+        outer.append(label("Activity", "page-title"))
+        outer.append(label("Live output from RootEmu commands (start, root, rw, snapshots, SDK).",
+                           "page-subtitle", wrap=True))
+
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.activity_spinner = Gtk.Spinner()
+        self.activity_spinner.set_visible(False)
+        bar.append(self.activity_spinner)
+        self.task_label = label("Idle", "section-title", hexpand=True)
+        bar.append(self.task_label)
+        bar.append(button("Copy", "edit-copy-symbolic", None, self._copy_activity))
+        bar.append(button("Clear", None, None, self._clear_activity))
+        outer.append(bar)
+
+        self.activity_sw, self.activity_tv = make_text_view(360)
+        self.activity_sw.set_vexpand(True)
+        self.activity_sw.set_min_content_height(420)
+        self.activity_buf = self.activity_tv.get_buffer()
+        outer.append(self.activity_sw)
+        return sw
+
+    def _copy_activity(self) -> None:
+        text = self.activity_buf.get_text(
+            self.activity_buf.get_start_iter(), self.activity_buf.get_end_iter(), False)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            display.get_clipboard().set(text)
+            self.toast("Activity log copied to clipboard")
+
+    def _clear_activity(self) -> None:
+        self.activity_buf.set_text("")
+
+    def append_activity(self, text: str) -> None:
+        if not text:
+            return
+        # keep the log bounded
+        if self.activity_buf.get_char_count() > 350_000:
+            self.activity_buf.delete(self.activity_buf.get_start_iter(),
+                                     self.activity_buf.get_iter_at_offset(100_000))
+        self.activity_buf.insert(self.activity_buf.get_end_iter(), text)
+        scroll_to_bottom(self.activity_sw)
+
+    # ------------------------------------------------------------ navigation --
+    def _on_nav_selected(self, _listbox: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
+        if row is None or self._navigating:
+            return
+        for key, item in self.nav_items.items():
+            if item.row is row:
+                self._show_page(key)
+                break
+
+    def _select_nav(self, key: str) -> None:
+        self._navigating = True
+        self.nav_list.select_row(self.nav_items[key].row)
+        self._navigating = False
+        self._show_page(key)
+
+    def switch_page(self, key: str) -> None:
+        self._select_nav(key)
+
+    def _show_page(self, key: str) -> None:
+        if self.stack.get_visible_child_name() != key:
+            self.stack.set_visible_child_name(key)
+        if key == "sdk" and not self.sdk_loaded:
+            self.refresh_sdk_async()
+        if key == "diagnostics" and not self.doctor_loaded:
+            self.refresh_doctor_async()
+
+    # -------------------------------------------------------- busy / toasts --
+    def toast(self, text: str) -> None:
+        try:
+            toast = Adw.Toast.new(text)
+            toast.set_timeout(4)
+            self.toasts.add_toast(toast)
+        except Exception:
+            pass
+
+    def _set_busy_ui(self, busy: bool, task: str | None = None) -> None:
+        if busy:
+            self.spinner.set_visible(True)
+            self.spinner.start()
+            self.activity_spinner.set_visible(True)
+            self.activity_spinner.start()
+            self.task_label.set_label((task or "Working") + " …")
+        else:
+            self.spinner.stop()
+            self.spinner.set_visible(False)
+            self.activity_spinner.stop()
+            self.activity_spinner.set_visible(False)
+            self.task_label.set_label("Idle")
+
+    # ---------------------------------------------------------- query logic --
+    def refresh_async(self) -> None:
+        if self.refresh_running:
+            return
+        self.refresh_running = True
+        threading.Thread(target=self._refresh_worker, daemon=True).start()
+
+    def _refresh_worker(self) -> None:
+        try:
+            if cli is None:
+                raise RuntimeError(f"rootemu CLI not found (looked near {CLI_PATH})")
+            cfg = cli.load_cfg_file()
+            sdk = cli.resolve_sdk(None, cfg)
+            avd_home = cli.resolve_avd_home(None, cfg)
+            sdk_ok = cli._sdk_valid(str(sdk))
+            avds = cli.list_avds_detailed(sdk, avd_home) if sdk_ok else []
+            running = cli.emulator_map(sdk) if sdk_ok else {}
+            snaps: dict[str, list] = {}
+            for a in avds:
+                nm = a["name"]
+                if nm in running:
+                    snaps[nm] = cli.parse_snapshot_list(sdk, running[nm])
+                else:
+                    raw = cli.avd_snapshots_on_disk(avd_home, nm)
+                    snaps[nm] = [{"id": x["id"], "size": f"{x['size_mb']}M",
+                                  "date": "", "on_disk": True} for x in raw]
+            data = {
+                "cfg": cfg, "sdk": str(sdk), "avd_home": str(avd_home),
+                "sdk_ok": sdk_ok, "avds": avds, "running": running,
+                "snaps": snaps, "error": None,
+            }
+        except Exception as exc:
+            data = {"cfg": {}, "sdk_ok": False, "avds": [], "running": {},
+                    "snaps": {}, "error": str(exc), "sdk": "", "avd_home": ""}
+        GLib.idle_add(self._apply_refresh, data)
+
+    def _apply_refresh(self, data: dict):
+        self.refresh_running = False
+        self.data = data
+        if data.get("error"):
+            self.title_widget.set_subtitle("Not ready — see Devices / Diagnostics")
+            self.toast(f"Refresh failed: {data['error']}")
+        else:
+            running = data.get("running", {})
+            if running:
+                parts = []
+                avd_by_name = {a["name"]: a for a in data.get("avds", [])}
+                for nm, serial in running.items():
+                    a = avd_by_name.get(nm)
+                    parts.append(f"{nm} running on {serial}" + (f" · Android {a['api']}" if a else ""))
+                self.title_widget.set_subtitle(" · ".join(parts))
+            else:
+                self.title_widget.set_subtitle("No emulator running")
+        self._build_devices()
+        self._rebuild_snapshot_dropdown()
+        self._update_cfg_rows()
+        return False
+
+    def capture_async(self, args: list[str], callback) -> None:
+        def worker():
+            out = ""
+            try:
+                env = os.environ.copy()
+                env["NO_COLOR"] = "1"
+                cp = subprocess.run([str(CLI_PATH), *args], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    text=True, env=env, timeout=180)
+                out = cp.stdout or ""
+            except Exception as exc:
+                out = f"error: {exc}"
+            GLib.idle_add(lambda: (callback(out), False)[1])
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ----------------------------------------------------------- run a CLI --
+    def run_cli(self, args: list[str], label: str | None = None,
+                on_done=None) -> bool:
+        if cli is None or CLI_PATH is None:
+            self.toast("rootemu CLI is not available")
+            return False
+        if self.busy:
+            self.toast("A task is already running — wait for it to finish")
+            return False
+        task = label or ("rootemu " + " ".join(args))
+        self.busy = True
+        self._set_busy_ui(True, task)
+        self.switch_page("activity")
+        printable = " ".join(args)
+        self.append_activity(f"\n$ rootemu {printable}\n")
+
+        def worker():
+            rc = 1
+            try:
+                env = os.environ.copy()
+                env["NO_COLOR"] = "1"
+                env["PYTHONUNBUFFERED"] = "1"
+                proc = subprocess.Popen(
+                    [str(CLI_PATH), *args], stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                    env=env, bufsize=0,
+                )
+                fd = proc.stdout.fileno()
+                while True:
+                    chunk = os.read(fd, 4096)
+                    if not chunk:
+                        break
+                    text = chunk.decode("utf-8", "replace")
+                    GLib.idle_add(self._append_activity_idle, text)
+                proc.stdout.close()
+                rc = proc.wait()
+            except Exception as exc:
+                GLib.idle_add(self._append_activity_idle, f"\nerror: {exc}\n")
+                rc = 1
+            GLib.idle_add(self._finish_cli, rc, task, on_done)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def _append_activity_idle(self, text: str):
+        self.append_activity(text)
+        return False
+
+    def _finish_cli(self, rc: int, task: str, on_done):
+        self.busy = False
+        self._set_busy_ui(False)
+        if rc == 0:
+            self.append_activity(f"\n✓ {task} — done\n")
+            self.toast(f"{task}: done")
+        else:
+            self.append_activity(f"\n✗ {task} — failed (exit code {rc})\n")
+            self.toast(f"{task} failed — see Activity")
+            self.switch_page("activity")
+        if on_done is not None:
+            try:
+                on_done()
+            except Exception:
+                pass
+        self.refresh_async()
+        return False
+
+    # ------------------------------------------------------------- actions --
+    def start_avd(self, avd: str, cold: bool = False, headless: bool = False,
+                  snapshot: str | None = None) -> None:
+        args = ["start", avd]
+        if cold:
+            args.append("--cold")
+        if headless:
+            args.append("--headless")
+        if snapshot:
+            args += ["--snapshot", snapshot]
+        if self.writable_state.get(avd, True):
+            args.append("--writable-system")
+        self.run_cli(args, label=f"Start {avd}")
+
+    def _confirm_wipe(self, name: str) -> None:
+        self.confirm(
+            f"Wipe data of '{name}'?",
+            "Deletes user data and all snapshots. The next start is a clean cold boot. "
+            "Stop the device first if it is running.",
+            "Wipe",
+            lambda: self.run_cli(["wipe", name], label=f"Wipe {name}"),
+            destructive=True,
+        )
+
+    def _confirm_delete(self, name: str) -> None:
+        self.confirm(
+            f"Delete AVD '{name}'?",
+            "Removes the virtual device and all of its data and snapshots. "
+            "Stop the device first if it is running.",
+            "Delete",
+            lambda: self.run_cli(["delete", name], label=f"Delete AVD {name}"),
+            destructive=True,
+        )
+
+    def run_setup(self) -> None:
+        self.run_cli(["setup"], label="Run RootEmu setup")
+
+    def _autostart_once(self):
+        if self.busy:
+            return False
+        self.run_cli(["quickstart"], label="Start default emulator")
+        return False
+
+    # --------------------------------------------------------- dialogs/UI --
+    def confirm(self, heading: str, body: str, action_label: str,
+                callback, destructive: bool = False) -> None:
+        dlg = Adw.AlertDialog(heading=heading, body=body)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("confirm", action_label)
+        dlg.set_response_appearance(
+            "confirm",
+            Adw.ResponseAppearance.DESTRUCTIVE if destructive else Adw.ResponseAppearance.SUGGESTED,
+        )
+        dlg.set_default_response("cancel")
+        dlg.set_close_response("cancel")
+
+        def on_response(_d, resp):
+            if resp == "confirm":
+                callback()
+
+        dlg.connect("response", on_response)
+        dlg.present(self)
+
+    def prompt_entry(self, heading: str, body: str, initial: str,
+                     action_label: str, callback) -> None:
+        dlg = Adw.AlertDialog(heading=heading, body=body)
+        entry = Gtk.Entry()
+        entry.set_text(initial)
+        entry.set_activates_default(True)
+        dlg.set_extra_child(entry)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("ok", action_label)
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("ok")
+        dlg.set_close_response("cancel")
+
+        def on_response(_d, resp):
+            if resp == "ok":
+                callback(entry.get_text().strip())
+
+        dlg.connect("response", on_response)
+        dlg.present(self)
+
+    def open_about(self) -> None:
+        dlg = Adw.AboutDialog()
+        dlg.set_application_name("RootEmu")
+        dlg.set_application_icon("rootemu")
+        dlg.set_version(VERSION)
+        dlg.set_developer_name("RootEmu Contributors")
+        dlg.set_comments(
+            "Lightweight, rootable Android emulator manager for bug hunters and "
+            "Android developers. Wraps the official Android SDK, Emulator (QEMU/KVM) "
+            "and ADB with quick-boot snapshots and a graphical device manager."
+        )
+        dlg.set_website("https://github.com/rootemu/rootemu")
+        dlg.set_copyright("© 2026 RootEmu Contributors")
+        dlg.set_license_type(Gtk.License.MIT_X11)
+        dlg.present(self)
+
+    def open_new_device_dialog(self) -> None:
+        cfg = self.data.get("cfg") or {}
+        dlg = Adw.Dialog()
+        dlg.set_title("New Virtual Device")
+        dlg.set_content_width(520)
+        dlg.set_content_height(720)
+
+        tv = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        header.set_show_start_title_buttons(False)
+        header.set_show_end_title_buttons(False)
+        cancel_btn = Gtk.Button(label="Cancel")
+        create_btn = button("Create", "list-add-symbolic", "suggested-action")
+        header.pack_start(cancel_btn)
+        header.pack_end(create_btn)
+        header.set_title_widget(Adw.WindowTitle(title="New Virtual Device"))
+        tv.add_top_bar(header)
+
+        page = Adw.PreferencesPage()
+        page.set_title("New Virtual Device")
+
+        g_basic = Adw.PreferencesGroup(title="Device")
+        g_basic.set_description("Name and Android version of the new virtual device.")
+
+        name_row = Adw.EntryRow(title="AVD name")
+        name_row.set_text("myphone")
+        g_basic.add(name_row)
+
+        api_row = Adw.EntryRow(title="Android API level")
+        api_row.set_text(str(cfg.get("api") or "37.2"))
+        g_basic.add(api_row)
+
+        img_row = Adw.ComboRow(title="System image")
+        img_row.set_model(Gtk.StringList.new([x[0] for x in IMAGE_CHOICES]))
+        img_default = cfg.get("tag") or "google_apis"
+        img_idx = next((i for i, x in enumerate(IMAGE_CHOICES) if x[1] == img_default), 0)
+        img_row.set_selected(img_idx)
+        g_basic.add(img_row)
+
+        dev_row = Adw.ComboRow(title="Device profile")
+        dev_row.set_model(Gtk.StringList.new([x[0] for x in DEVICE_CHOICES]))
+        dev_default = cfg.get("device") or "pixel_10"
+        dev_idx = next((i for i, x in enumerate(DEVICE_CHOICES) if x[1] == dev_default), 0)
+        dev_row.set_selected(dev_idx)
+        g_basic.add(dev_row)
+        page.add(g_basic)
+
+        g_perf = Adw.PreferencesGroup(title="Hardware")
+        g_perf.set_description("Tune performance vs. resource usage. Defaults are great on most machines.")
+
+        ram_row = Adw.SpinRow.new_with_range(1024, 16384, 256)
+        ram_row.set_title("RAM (MB)")
+        ram_row.set_value(3072)
+        g_perf.add(ram_row)
+
+        cores_row = Adw.SpinRow.new_with_range(1, 16, 1)
+        cores_row.set_title("CPU cores")
+        cores_row.set_value(4)
+        g_perf.add(cores_row)
+
+        disk_row = Adw.ComboRow(title="Data partition size")
+        disk_row.set_model(Gtk.StringList.new(DISK_CHOICES))
+        disk_row.set_selected(1)  # 6G
+        g_perf.add(disk_row)
+
+        gpu_row = Adw.ComboRow(title="GPU mode")
+        gpu_row.set_model(Gtk.StringList.new([x[0] for x in GPU_CHOICES]))
+        gpu_row.set_selected(0)
+        g_perf.add(gpu_row)
+        page.add(g_perf)
+
+        g_hint = Adw.PreferencesGroup()
+        hint = Gtk.Label(label=(
+            "Tip: google_apis and default images are userdebug builds and support adb root. "
+            "Play Store images are signed and cannot be rooted. Choosing an API level that is not "
+            "installed yet will download its system image automatically (several GB)."
+        ))
+        hint.set_wrap(True)
+        hint.set_xalign(0.0)
+        hint.add_css_class("meta")
+        hint.set_margin_top(6)
+        hint.set_margin_bottom(6)
+        hint.set_margin_start(6)
+        hint.set_margin_end(6)
+        g_hint.add(hint)
+        page.add(g_hint)
+
+        tv.set_content(page)
+        dlg.set_child(tv)
+
+        def on_cancel(*_a):
+            dlg.close()
+
+        def on_create(*_a):
+            name = name_row.get_text().strip()
+            api = api_row.get_text().strip()
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", name or ""):
+                self.toast("Device name may only contain letters, digits, '.', '_' and '-'")
+                return
+            if not re.fullmatch(r"[0-9]+(\.[0-9]+)?", api or ""):
+                self.toast("API level should look like 37.2 or 36")
+                return
+            image = IMAGE_CHOICES[max(0, img_row.get_selected())][1]
+            device = DEVICE_CHOICES[max(0, dev_row.get_selected())][1]
+            ram = str(int(ram_row.get_value()))
+            cores = str(int(cores_row.get_value()))
+            disk = DISK_CHOICES[max(0, disk_row.get_selected())]
+            gpu = GPU_CHOICES[max(0, gpu_row.get_selected())][1]
+            dlg.close()
+            self.run_cli([
+                "create", name,
+                "--api", api, "--image", image, "--device", device,
+                "--ram", ram, "--cores", cores, "--disk", disk, "--gpu", gpu,
+            ], label=f"Create AVD {name}")
+
+        cancel_btn.connect("clicked", on_cancel)
+        create_btn.connect("clicked", on_create)
+        dlg.present(self)
+
+
+# --------------------------------------------------------------------------- #
+# Application
+# --------------------------------------------------------------------------- #
+class RootEmuApp(Adw.Application):
+    def __init__(self, autostart: bool = False):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
+        self.autostart = autostart
+        self.window: RootEmuWindow | None = None
+        self.connect("activate", self.on_activate)
+
+    def on_activate(self, _app):
+        if self.window is None:
+            self.window = RootEmuWindow(self, autostart=self.autostart)
+        self.window.present()
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    autostart = "--start" in argv
+    if CLI_PATH is None:
+        print("[rootemu-gui] rootemu CLI not found — install the rootemu package.", file=sys.stderr)
+        return 1
+    install_css()
+    Adw.init()
+    app = RootEmuApp(autostart=autostart)
+    return app.run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

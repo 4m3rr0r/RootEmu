@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=RootEmu Device Manager
+GenericName=Android Emulator Manager
+Comment=Graphical rootable Android emulator manager: AVDs, quick-boot snapshots, SDK and root tools
+Exec=rootemu gui
+Icon=rootemu
+Terminal=false
+Categories=Development;
+Keywords=android;emulator;avd;root;adb;kvm;rootphone;bug;bounty;testing;mobile;
+StartupNotify=true
+StartupWMClass=com.rootemu.Manager

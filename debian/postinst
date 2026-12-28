@@ -1,0 +1,28 @@
+#!/bin/sh
+set -e
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+fi
+
+cat <<'EOF'
+
+  RootEmu is installed.
+
+  Next step (as your normal user, NOT with sudo):
+      rootemu setup
+
+  Then:
+      rootemu gui              # open the graphical Device Manager
+      rootemu gui --start      # open the GUI and quick-boot the default emulator
+      rootemu start rootphone  # or quick-boot from the command line
+
+  Desktop launchers "RootEmu Device Manager" and
+  "Start Root Android Emulator" are in your applications menu.
+  Run `rootemu setup` to also add them to your Desktop.
+
+EOF
+exit 0

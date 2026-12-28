@@ -1,0 +1,2390 @@
+#!/usr/bin/env python3
+"""
+RootEmu — lightweight Android emulator device manager for bug hunters & app developers.
+
+Wraps the official Android SDK command-line tools, Android Emulator and ADB:
+  * one-command install of SDK + emulator + rootable Android system image
+  * AVD creation (Pixel profiles, RAM/cores/disk/GPU tuning)
+  * rootable userdebug images (`adb root`), writable /system overlay
+  * quick-boot snapshots (save / load / list / delete) like Android Studio
+  * SDK package management, diagnostics, interactive device-manager menu
+
+Works on any x86_64 Linux with KVM (Debian/Ubuntu primary target).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+APP = "rootemu"
+VERSION = "1.4.0"
+
+DEFAULT_API = "37.2"
+DEFAULT_TAG = "google_apis"
+DEFAULT_ABI = "x86_64"
+DEFAULT_DEVICE = "pixel_10"
+DEFAULT_AVD = "rootphone"
+DEFAULT_RAM = "3072"
+DEFAULT_CORES = "4"
+DEFAULT_DISK = "6G"
+
+CMDLINE_TOOLS_URL = (
+    "https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip"
+)
+SYSIMG_REPO_URL = "https://dl.google.com/android/repository/sys-img/{tag}/sys-img2-3.xml"
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP
+CONFIG_FILE = CONFIG_DIR / "config.json"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / APP
+ENV_FILE = CONFIG_DIR / "env.sh"
+
+# Former product name — used only for one-time migration of config, state and shortcuts.
+LEGACY_APP = "fastdroid"
+LEGACY_CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / LEGACY_APP
+LEGACY_STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / LEGACY_APP
+LEGACY_ENV_FILE = LEGACY_CONFIG_DIR / "env.sh"
+
+APT_DEPS = [
+    "python3", "python3-gi", "gir1.2-gtk-4.0", "gir1.2-adw-1",
+    "default-jre-headless", "curl", "unzip", "xz-utils", "ca-certificates",
+    "libpulse0", "libnss3", "libx11-6", "libxcomposite1", "libxcursor1", "libxi6",
+    "libxtst6", "libgl1", "libvulkan1", "mesa-vulkan-drivers", "desktop-file-utils",
+]
+
+# --------------------------------------------------------------------------- #
+# Terminal helpers
+# --------------------------------------------------------------------------- #
+_TTY = sys.stdout.isatty()
+
+
+def _c(code: str, s: str) -> str:
+    if not _TTY or os.environ.get("NO_COLOR"):
+        return s
+    return f"\033[{code}m{s}\033[0m"
+
+
+def info(msg: str) -> None:
+    print(f"{_c('1;34', '[rootemu]')} {msg}")
+
+
+def ok(msg: str) -> None:
+    print(f"{_c('1;32', '  ok')}   {msg}")
+
+
+def warn(msg: str) -> None:
+    print(f"{_c('1;33', '  warn')} {msg}")
+
+
+def fail(msg: str) -> None:
+    print(f"{_c('1;31', '  fail')} {msg}", file=sys.stderr)
+
+
+def die(msg: str, code: int = 1):
+    fail(msg)
+    sys.exit(code)
+
+
+def run(cmd, env=None, check=False, capture=True, input_text=None, timeout=None):
+    """Run a command; returns CompletedProcess."""
+    try:
+        cp = subprocess.run(
+            [str(c) for c in cmd],
+            env=env,
+            input=input_text,
+            text=True,
+            capture_output=capture,
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        if check:
+            raise RuntimeError(f"command not found: {cmd[0]}") from exc
+        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+    except subprocess.TimeoutExpired as exc:
+        if check:
+            raise RuntimeError(f"command timed out: {cmd[0]}") from exc
+        return subprocess.CompletedProcess(cmd, 124, exc.stdout or "", exc.stderr or "")
+    if check and cp.returncode != 0:
+        out = (cp.stderr or cp.stdout or "").strip()
+        raise RuntimeError(f"command failed ({cp.returncode}): {' '.join(map(str, cmd))}\n{out}")
+    return cp
+
+
+def have(binary: str) -> bool:
+    return shutil.which(binary) is not None
+
+
+# --------------------------------------------------------------------------- #
+# Configuration / paths
+# --------------------------------------------------------------------------- #
+def load_cfg_file() -> dict:
+    try:
+        return json.loads(CONFIG_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def save_cfg_file(cfg: dict) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n")
+
+
+def migrate_legacy() -> None:
+    """One-time migration from the former FastDroid product name."""
+    # config + env file
+    if not CONFIG_FILE.exists():
+        old_cfg = LEGACY_CONFIG_DIR / "config.json"
+        if old_cfg.exists():
+            try:
+                CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(old_cfg, CONFIG_FILE)
+                if LEGACY_ENV_FILE.exists() and not ENV_FILE.exists():
+                    shutil.copy2(LEGACY_ENV_FILE, ENV_FILE)
+            except Exception:
+                pass
+    # logs / runtime state
+    if LEGACY_STATE_DIR.exists():
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            for f in LEGACY_STATE_DIR.iterdir():
+                if f.is_file() and not (STATE_DIR / f.name).exists():
+                    shutil.copy2(f, STATE_DIR / f.name)
+        except Exception:
+            pass
+    # old desktop shortcut
+    try:
+        desktop = Path.home() / "Desktop"
+        if have("xdg-user-dir"):
+            p = (run(["xdg-user-dir", "DESKTOP"]).stdout or "").strip()
+            if p and p != str(Path.home()):
+                desktop = Path(p)
+        old_shortcut = desktop / "FastDroid Device Manager.desktop"
+        if old_shortcut.exists():
+            old_shortcut.unlink()
+    except Exception:
+        pass
+    # old shell hook lines pointing at ~/.config/fastdroid/env.sh
+    old_line = f'. "{LEGACY_ENV_FILE}"'
+    old_marker = "# FastDroid Android environment"
+    for rc in (Path.home() / ".bashrc", Path.home() / ".zshrc"):
+        try:
+            if not rc.exists():
+                continue
+            txt = rc.read_text(errors="replace")
+            if old_line not in txt and old_marker not in txt:
+                continue
+            kept = [ln for ln in txt.splitlines()
+                    if ln.strip() != old_line and ln.strip() != old_marker]
+            rc.write_text("\n".join(kept) + ("\n" if kept else ""))
+        except Exception:
+            continue
+
+
+def _sdk_from_env_file() -> str | None:
+    """Find an existing SDK path configured by a previous manual setup."""
+    candidates = [
+        Path.home() / ".config" / "android-env.sh",
+        Path.home() / ".config" / APP / "env.sh",
+    ]
+    for f in candidates:
+        if f.exists():
+            try:
+                txt = f.read_text()
+            except Exception:
+                continue
+            m = re.search(r'ANDROID_HOME=["\']?([^"\'\n]+)', txt)
+            if m:
+                return os.path.expanduser(m.group(1))
+    return None
+
+
+def _sdk_valid(p: str | None) -> bool:
+    if not p:
+        return False
+    return (Path(p) / "cmdline-tools" / "latest" / "bin" / "sdkmanager").exists()
+
+
+def resolve_sdk(args=None, cfg: dict | None = None) -> Path:
+    cfg = cfg if cfg is not None else load_cfg_file()
+    override = getattr(args, "sdk_root", None) if args else None
+    candidates = [
+        override,
+        os.environ.get("ROOTEMU_SDK_ROOT"),
+        cfg.get("sdk_root"),
+        os.environ.get("ANDROID_HOME"),
+        os.environ.get("ANDROID_SDK_ROOT"),
+        _sdk_from_env_file(),
+    ]
+    for c in candidates:
+        if c:
+            p = Path(os.path.expanduser(c))
+            if _sdk_valid(str(p)):
+                return p
+    # even if not valid yet, prefer an explicitly requested location
+    for c in (override, os.environ.get("ROOTEMU_SDK_ROOT"), cfg.get("sdk_root"),
+              os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT"),
+              _sdk_from_env_file()):
+        if c:
+            return Path(os.path.expanduser(c))
+    return Path.home() / "Android" / "Sdk"
+
+
+def resolve_avd_home(args=None, cfg: dict | None = None) -> Path:
+    cfg = cfg if cfg is not None else load_cfg_file()
+    override = getattr(args, "avd_home", None) if args else None
+    c = (
+        override
+        or os.environ.get("ROOTEMU_AVD_HOME")
+        or os.environ.get("ANDROID_AVD_HOME")
+        or cfg.get("avd_home")
+        or str(Path.home() / ".android" / "avd")
+    )
+    return Path(os.path.expanduser(c))
+
+
+def tool_path(sdk: Path, name: str) -> Path | None:
+    if name in ("sdkmanager", "avdmanager"):
+        p = sdk / "cmdline-tools" / "latest" / "bin" / name
+        if p.exists():
+            return p
+        for alt in sorted((sdk / "cmdline-tools").glob("*/bin/" + name)):
+            return alt
+        return None
+    if name == "adb":
+        p = sdk / "platform-tools" / "adb"
+        return p if p.exists() else (Path(shutil.which("adb")) if shutil.which("adb") else None)
+    if name == "emulator":
+        p = sdk / "emulator" / "emulator"
+        return p if p.exists() else (Path(shutil.which("emulator")) if shutil.which("emulator") else None)
+    return None
+
+
+def sdk_env(sdk: Path, avd_home: Path | None = None) -> dict:
+    env = os.environ.copy()
+    env["ANDROID_HOME"] = str(sdk)
+    env["ANDROID_SDK_ROOT"] = str(sdk)
+    if avd_home is not None:
+        env["ANDROID_AVD_HOME"] = str(avd_home)
+    extras = [
+        sdk / "platform-tools",
+        sdk / "emulator",
+        sdk / "cmdline-tools" / "latest" / "bin",
+    ]
+    env["PATH"] = os.pathsep.join(str(p) for p in extras) + os.pathsep + env.get("PATH", "")
+    # Allow the emulator enough time to finish writing a quick-boot snapshot on exit.
+    env.setdefault("ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL", "120")
+    return env
+
+
+def require_sdk(args, cfg=None) -> tuple[Path, Path]:
+    cfg = cfg if cfg is not None else load_cfg_file()
+    sdk = resolve_sdk(args, cfg)
+    if not _sdk_valid(str(sdk)):
+        die(
+            f"Android SDK not found at {sdk}.\n"
+            "Run: rootemu setup"
+        )
+    avd_home = resolve_avd_home(args, cfg)
+    return sdk, avd_home
+
+
+def avd_dir(avd_home: Path, name: str) -> Path:
+    return avd_home / f"{name}.avd"
+
+
+def avd_ini(avd_home: Path, name: str) -> Path:
+    return avd_home / f"{name}.ini"
+
+
+def read_ini(path: Path) -> dict:
+    data: dict[str, str] = {}
+    try:
+        for line in path.read_text(errors="replace").splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                data[k.strip()] = v.strip()
+    except Exception:
+        pass
+    return data
+
+
+def write_ini(path: Path, data: dict) -> None:
+    path.write_text("".join(f"{k}={v}\n" for k, v in data.items()))
+
+
+# --------------------------------------------------------------------------- #
+# Image helpers
+# --------------------------------------------------------------------------- #
+def image_pkg(api: str, tag: str, abi: str) -> str:
+    return f"system-images;android-{api};{tag};{abi}"
+
+
+def image_dir(sdk: Path, api: str, tag: str, abi: str) -> Path:
+    return sdk / "system-images" / f"android-{api}" / tag / abi
+
+
+def image_installed(sdk: Path, api: str, tag: str, abi: str) -> bool:
+    d = image_dir(sdk, api, tag, abi)
+    return (d / "source.properties").exists() and (d / "system.img").exists()
+
+
+def _find_xml(el, name: str):
+    for child in el.iter():
+        if child.tag.split("}")[-1] == name:
+            return child
+    return None
+
+
+def _text(el, name: str, default: str = "") -> str:
+    c = _find_xml(el, name)
+    return (c.text or "").strip() if c is not None else default
+
+
+class RepoError(RuntimeError):
+    pass
+
+
+def fetch_repo_image(api: str, tag: str, abi: str) -> dict:
+    """Fetch the remote-package description for a system image from Google's repo XML."""
+    url = SYSIMG_REPO_URL.format(tag=tag)
+    try:
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            xml_data = resp.read()
+    except Exception as exc:
+        raise RepoError(f"could not fetch {url}: {exc}") from exc
+    root = ET.fromstring(xml_data)
+    pkg_path = image_pkg(api, tag, abi)
+    target = None
+    for el in root.iter():
+        if el.tag.split("}")[-1] == "remotePackage" and el.attrib.get("path") == pkg_path:
+            target = el
+            break
+    if target is None:
+        raise RepoError(f"package {pkg_path} not found in {url}")
+    td = _find_xml(target, "type-details")
+    archive = _find_xml(target, "complete")
+    if td is None or archive is None:
+        raise RepoError(f"incomplete repo metadata for {pkg_path}")
+    rev = _find_xml(target, "revision")
+    tag_el = _find_xml(td, "tag")
+    vendor_el = _find_xml(td, "vendor")
+    dl = _find_xml(archive, "url")
+    sz = _find_xml(archive, "size")
+    ck = _find_xml(archive, "checksum")
+    if dl is None or not dl.text:
+        raise RepoError(f"no archive URL for {pkg_path}")
+    return {
+        "path": pkg_path,
+        "url": dl.text.strip(),
+        "size": int((sz.text or "0").strip()) if sz is not None else 0,
+        "checksum": (ck.text or "").strip() if ck is not None else "",
+        "checksum_type": ck.attrib.get("type", "sha1") if ck is not None else "sha1",
+        "api_level": _text(td, "api-level", api),
+        "extension_level": _text(td, "extension-level", ""),
+        "base_extension": _text(td, "base-extension", ""),
+        "tag_id": _text(tag_el, "id", tag) if tag_el is not None else tag,
+        "tag_display": _text(tag_el, "display", tag) if tag_el is not None else tag,
+        "vendor_id": _text(vendor_el, "id", "google") if vendor_el is not None else "google",
+        "vendor_display": _text(vendor_el, "display", "Google Inc.") if vendor_el is not None else "Google Inc.",
+        "abi": _text(td, "abi", abi),
+        "rev_major": _text(rev, "major", "1") if rev is not None else "1",
+        "rev_minor": _text(rev, "minor", "0") if rev is not None else "0",
+        "rev_micro": _text(rev, "micro", "0") if rev is not None else "0",
+        "display_name": _text(target, "display-name", pkg_path),
+    }
+
+
+def _license_xml(sdk: Path) -> str:
+    """Reuse the SDK license text from the emulator package.xml when available."""
+    emu_pkg = sdk / "emulator" / "package.xml"
+    if emu_pkg.exists():
+        try:
+            xml = emu_pkg.read_text(errors="replace")
+            m = re.search(r'<license\b[^>]*id="android-sdk-license"[^>]*>.*?</license>', xml, re.S)
+            if m:
+                return m.group(0)
+        except Exception:
+            pass
+    return ('<license id="android-sdk-license" type="text">'
+            'Android Software Development Kit License Agreement</license>')
+
+
+def write_image_package_xml(sdk: Path, meta: dict) -> None:
+    """Write a local package.xml that avdmanager/sdkmanager accept.
+
+    Uses the sys-img2/03 schema namespace because it carries the classic
+    <abi> element (the v5 schema expects <abis> and makes avdmanager crash
+    with an empty ABI list).
+    """
+    d = image_dir(sdk, meta["api_level"], meta["tag_id"], meta["abi"])
+    d.mkdir(parents=True, exist_ok=True)
+    ext_lines = ""
+    if meta.get("extension_level"):
+        ext_lines += f"      <extension-level>{meta['extension_level']}</extension-level>\n"
+    if meta.get("base_extension"):
+        ext_lines += f"      <base-extension>{meta['base_extension']}</base-extension>\n"
+    rev = f"""    <revision>
+      <major>{meta['rev_major']}</major>
+      <minor>{meta['rev_minor']}</minor>
+      <micro>{meta['rev_micro']}</micro>
+    </revision>
+"""
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<ns2:repository xmlns:ns2="http://schemas.android.com/repository/android/common/02" xmlns:ns16="http://schemas.android.com/sdk/android/repo/sys-img2/03" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  {_license_xml(sdk)}
+  <localPackage path="{meta['path']}" obsolete="false">
+    <type-details xsi:type="ns16:sysImgDetailsType">
+      <api-level>{meta['api_level']}</api-level>
+{ext_lines}      <tag>
+        <id>{meta['tag_id']}</id>
+        <display>{meta['tag_display']}</display>
+      </tag>
+      <vendor>
+        <id>{meta['vendor_id']}</id>
+        <display>{meta['vendor_display']}</display>
+      </vendor>
+      <abi>{meta['abi']}</abi>
+    </type-details>
+{rev}    <display-name>{meta['display_name']}</display-name>
+    <uses-license ref="android-sdk-license" />
+  </localPackage>
+</ns2:repository>
+"""
+    (d / "package.xml").write_text(xml)
+
+
+def ensure_image_package_xml(sdk: Path, api: str, tag: str, abi: str) -> None:
+    """Repair a manually-unpacked system image so avdmanager can see it."""
+    d = image_dir(sdk, api, tag, abi)
+    if not (d / "source.properties").exists():
+        return
+    if (d / "package.xml").exists():
+        return
+    try:
+        meta = fetch_repo_image(api, tag, abi)
+        write_image_package_xml(sdk, meta)
+        ok(f"registered system image ({image_pkg(api, tag, abi)})")
+    except Exception as exc:
+        warn(f"could not synthesize package.xml for {image_pkg(api, tag, abi)}: {exc}")
+
+
+def _sha1_file(path: Path) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def manual_install_image(sdk: Path, api: str, tag: str, abi: str) -> None:
+    """Resumable download + manual unpack, used when sdkmanager's downloader fails."""
+    meta = fetch_repo_image(api, tag, abi)
+    pkg_path = meta["path"]
+    url = meta["url"]
+    if not url.startswith("http"):
+        url = "https://dl.google.com/android/repository/" + url.lstrip("/")
+    dl_dir = sdk / ".downloads"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = dl_dir / Path(url).name
+    info(f"downloading {pkg_path} (resumable) ...")
+    if meta["size"] and zip_path.exists() and zip_path.stat().st_size == meta["size"]:
+        info("archive already downloaded, verifying checksum")
+    else:
+        curl = ["curl", "-fL", "-C", "-", "--retry", "20", "--retry-delay", "3",
+                "--retry-all-errors", "-o", str(zip_path), url]
+        if not have("curl"):
+            die("curl is required for the manual download fallback")
+        rc = subprocess.run(curl).returncode
+        if rc != 0:
+            die(f"download failed (curl exit {rc}); re-run the command to resume")
+    size = zip_path.stat().st_size
+    if meta["size"] and size != meta["size"]:
+        die(f"download size mismatch: got {size}, expected {meta['size']}")
+    if meta["checksum"]:
+        digest = _sha1_file(zip_path)
+        if digest.lower() != meta["checksum"].lower():
+            die(f"checksum mismatch for {zip_path.name} (sha1 {digest})")
+        ok("checksum verified")
+    target = image_dir(sdk, api, tag, abi)
+    tmp = target.parent / (".unpack-" + abi)
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+    info(f"unpacking {zip_path.name} ...")
+    rc = subprocess.run(["unzip", "-q", "-o", str(zip_path), "-d", str(tmp)]).returncode
+    if rc != 0:
+        die("unzip failed")
+    # flatten single top-level directory (zips contain x86_64/...)
+    entries = [e for e in tmp.iterdir() if e.name != "__MACOSX"]
+    src = entries[0] if len(entries) == 1 and entries[0].is_dir() else tmp
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True, exist_ok=True)
+    for item in src.iterdir():
+        shutil.move(str(item), str(target / item.name))
+    shutil.rmtree(tmp, ignore_errors=True)
+    write_image_package_xml(sdk, meta)
+    ok(f"installed {pkg_path} into {target}")
+
+
+# --------------------------------------------------------------------------- #
+# SDK setup / management
+# --------------------------------------------------------------------------- #
+def sdk_licenses(sdk: Path, avd_home: Path | None = None) -> None:
+    sdkmanager = tool_path(sdk, "sdkmanager")
+    if not sdkmanager:
+        die("sdkmanager not found (run: rootemu setup)")
+    env = sdk_env(sdk, avd_home)
+    info("accepting Android SDK licenses ...")
+    cp = run([sdkmanager, "--licenses"], env=env, input_text="y\n" * 60, timeout=180)
+    if cp.returncode != 0:
+        tail = "\n".join(((cp.stdout or "") + "\n" + (cp.stderr or "")).splitlines()[-5:])
+        warn(f"sdkmanager --licenses returned {cp.returncode}: {tail}")
+    else:
+        ok("licenses accepted")
+
+
+def install_cmdline_tools(sdk: Path) -> None:
+    sdkmanager = sdk / "cmdline-tools" / "latest" / "bin" / "sdkmanager"
+    if sdkmanager.exists():
+        return
+    if not have("curl") or not have("unzip"):
+        die("curl and unzip are required to install the Android command-line tools")
+    if not have("java"):
+        die(
+            "Java is required for sdkmanager/avdmanager.\n"
+            "Install it with: sudo apt-get install -y default-jre-headless"
+        )
+    dl_dir = sdk / ".downloads"
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = dl_dir / Path(CMDLINE_TOOLS_URL).name
+    info("downloading Android command-line tools ...")
+    cp = subprocess.run([
+        "curl", "-fL", "-C", "-", "--retry", "10", "--retry-delay", "3",
+        "--retry-all-errors", "-o", str(zip_path), CMDLINE_TOOLS_URL,
+    ])
+    if cp.returncode != 0:
+        die("failed to download command-line tools")
+    tmp = sdk / "cmdline-tools" / ".tmp-install"
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+    cp = subprocess.run(["unzip", "-q", "-o", str(zip_path), "-d", str(tmp)])
+    if cp.returncode != 0:
+        die("failed to unzip command-line tools")
+    src = tmp / "cmdline-tools"
+    if not src.exists():
+        entries = [e for e in tmp.iterdir() if e.is_dir()]
+        src = entries[0] if entries else tmp
+    dest = sdk / "cmdline-tools" / "latest"
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(src), str(dest))
+    shutil.rmtree(tmp, ignore_errors=True)
+    if not sdkmanager.exists():
+        die("command-line tools install did not produce sdkmanager")
+    ok("Android command-line tools installed")
+
+
+def sdk_install_packages(sdk: Path, avd_home: Path | None, packages: list[str],
+                         allow_image_fallback: bool = True) -> None:
+    sdkmanager = tool_path(sdk, "sdkmanager")
+    if not sdkmanager:
+        die("sdkmanager not found (run: rootemu setup)")
+    env = sdk_env(sdk, avd_home)
+    to_install = []
+    for p in packages:
+        if p.startswith("system-images;"):
+            parts = p.split(";")
+            if len(parts) == 4 and image_installed(sdk, parts[1].replace("android-", ""), parts[2], parts[3]):
+                ensure_image_package_xml(sdk, parts[1].replace("android-", ""), parts[2], parts[3])
+                ok(f"already installed: {p}")
+                continue
+        to_install.append(p)
+    if not to_install:
+        return
+    info("installing SDK packages: " + ", ".join(to_install))
+    cp = run([sdkmanager, "--install", *to_install], env=env, input_text="y\n" * 80, timeout=3600)
+    failed_images: list[str] = []
+    if cp.returncode != 0:
+        tail = "\n".join(((cp.stdout or "") + "\n" + (cp.stderr or "")).splitlines()[-6:])
+        warn(f"sdkmanager exited {cp.returncode}: {tail}")
+        for p in to_install:
+            parts = p.split(";")
+            if len(parts) == 4 and p.startswith("system-images;"):
+                api = parts[1].replace("android-", "")
+                if not image_installed(sdk, api, parts[2], parts[3]):
+                    failed_images.append(p)
+            else:
+                die(f"failed to install {p}")
+    for p in to_install:
+        if p.startswith("system-images;"):
+            parts = p.split(";")
+            api = parts[1].replace("android-", "")
+            if not image_installed(sdk, api, parts[2], parts[3]):
+                failed_images.append(p)
+            else:
+                ensure_image_package_xml(sdk, api, parts[2], parts[3])
+    if failed_images:
+        if not allow_image_fallback:
+            die("system image install failed: " + ", ".join(failed_images))
+        for p in failed_images:
+            parts = p.split(";")
+            api = parts[1].replace("android-", "")
+            try:
+                manual_install_image(sdk, api, parts[2], parts[3])
+            except RepoError as exc:
+                die(f"sdkmanager failed and manual install failed for {p}: {exc}")
+    ok("SDK packages ready")
+
+
+_DESKTOP_MANAGER = """[Desktop Entry]
+Type=Application
+Version=1.0
+Name=RootEmu Device Manager
+Comment=Graphical rootable Android emulator manager (devices, snapshots, SDK, root)
+Exec=rootemu gui
+Icon=rootemu
+Terminal=false
+Categories=Development;
+Keywords=android;emulator;avd;root;adb;kvm;snapshot;rootemu;
+StartupNotify=true
+StartupWMClass=com.rootemu.Manager
+"""
+
+_DESKTOP_QUICK = """[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Start Root Android Emulator
+Comment=Open RootEmu and quick-boot the default rooted Android emulator
+Exec=rootemu gui --start
+Icon=rootemu
+Terminal=false
+Categories=Development;
+Keywords=android;emulator;quickboot;root;adb;kvm;rootemu;
+StartupNotify=true
+StartupWMClass=com.rootemu.Manager
+"""
+
+
+def create_desktop_shortcuts() -> list:
+    """Place RootEmu launchers on the user's Desktop (like Android Studio does)."""
+    desktop = None
+    if have("xdg-user-dir"):
+        cp = run(["xdg-user-dir", "DESKTOP"])
+        p = (cp.stdout or "").strip()
+        if p and p != str(Path.home()):
+            desktop = Path(p)
+    if desktop is None:
+        desktop = Path.home() / "Desktop"
+    if not desktop.exists():
+        return []
+    legacy = desktop / "FastDroid Device Manager.desktop"
+    if legacy.exists():
+        try:
+            legacy.unlink()
+        except Exception:
+            pass
+    created = []
+    for fname, content in (
+        ("RootEmu Device Manager.desktop", _DESKTOP_MANAGER),
+        ("Start Root Android Emulator.desktop", _DESKTOP_QUICK),
+    ):
+        try:
+            p = desktop / fname
+            p.write_text(content)
+            p.chmod(0o755)
+            if have("gio"):
+                run(["gio", "set", str(p), "metadata::trusted", "true"])
+            created.append(p)
+        except Exception:
+            pass
+    return created
+
+
+def write_env_files(cfg: dict) -> None:
+    sdk = cfg["sdk_root"]
+    avd_home = cfg.get("avd_home") or str(Path.home() / ".android" / "avd")
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    ENV_FILE.write_text(
+        "# RootEmu environment (generated by `rootemu setup`)\n"
+        f'export ANDROID_HOME="{sdk}"\n'
+        'export ANDROID_SDK_ROOT="$ANDROID_HOME"\n'
+        f'export ANDROID_AVD_HOME="{avd_home}"\n'
+        'export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:'
+        '$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"\n'
+    )
+    line = f'. "{ENV_FILE}"'
+    for rc in (Path.home() / ".bashrc", Path.home() / ".zshrc"):
+        if not rc.exists() and rc.name == ".zshrc":
+            continue
+        try:
+            txt = rc.read_text(errors="replace")
+        except Exception:
+            continue
+        if str(ENV_FILE) in txt:
+            continue
+        with open(rc, "a") as fh:
+            if txt and not txt.endswith("\n"):
+                fh.write("\n")
+            fh.write(f"# RootEmu Android environment\n{line}\n")
+
+
+def detect_kvm() -> tuple[bool, str]:
+    dev = Path("/dev/kvm")
+    if not dev.exists():
+        return False, "/dev/kvm missing — enable VT-x/AMD-V (SVM) in BIOS"
+    if not os.access(dev, os.R_OK | os.W_OK):
+        return False, "/dev/kvm is not readable/writable by your user — run: sudo usermod -aG kvm $USER (then re-login)"
+    virt = ""
+    try:
+        cpu = Path("/proc/cpuinfo").read_text()
+        virt = "svm" if "svm" in cpu else ("vmx" if "vmx" in cpu else "")
+    except Exception:
+        pass
+    return True, f"KVM usable ({virt or 'virtualization'} enabled)"
+
+
+def detect_gpu() -> tuple[bool, str]:
+    try:
+        cp = run(["vulkaninfo", "--summary"], capture=True, timeout=8)
+        out = (cp.stdout or "") + (cp.stderr or "")
+        m = re.search(r"deviceName\s*=\s*(.+)", out)
+        if m:
+            return True, f"Vulkan: {m.group(1).strip()}"
+    except Exception:
+        pass
+    icds = list(Path("/usr/share/vulkan/icd.d").glob("*.json")) if Path("/usr/share/vulkan/icd.d").exists() else []
+    if icds:
+        return True, "Vulkan ICDs present (host GPU available)"
+    return False, "no Vulkan/GPU detected — emulator will fall back to software rendering"
+
+
+def setup_all(args) -> int:
+    cfg = load_cfg_file()
+    if getattr(args, "sdk_root", None):
+        sdk = Path(os.path.expanduser(args.sdk_root)).absolute()
+    else:
+        sdk = resolve_sdk(args, cfg).absolute()
+    avd_home = resolve_avd_home(args, cfg).absolute() if getattr(args, "avd_home", None) else (
+        Path(os.path.expanduser(cfg.get("avd_home") or os.environ.get("ANDROID_AVD_HOME")
+                               or str(Path.home() / ".android" / "avd"))).absolute()
+    )
+    api = args.api or cfg.get("api") or DEFAULT_API
+    tag = args.image or cfg.get("tag") or DEFAULT_TAG
+    abi = args.abi or cfg.get("abi") or DEFAULT_ABI
+    device = args.device or cfg.get("device") or DEFAULT_DEVICE
+    avd_name = args.avd or cfg.get("default_avd") or DEFAULT_AVD
+    do_avd = not args.no_avd
+
+    info(f"RootEmu {VERSION} setup")
+    if platform.system() != "Linux":
+        die("RootEmu only supports Linux (x86_64 with KVM).")
+    if platform.machine() not in ("x86_64", "amd64"):
+        die(f"RootEmu requires an x86_64 host (this is {platform.machine()}).")
+
+    kvm_ok, kvm_msg = detect_kvm()
+    if kvm_ok:
+        ok(kvm_msg)
+    else:
+        warn(kvm_msg)
+
+    # optional dependency installation
+    missing_bins = [b for b in ("java", "curl", "unzip") if not have(b)]
+    if missing_bins and getattr(args, "install_deps", False):
+        if os.geteuid() != 0 and not have("sudo"):
+            die("missing dependencies and no sudo available: " + ", ".join(missing_bins))
+        apt_cmd = ["apt-get", "update"]
+        subprocess.run((["sudo"] if os.geteuid() != 0 else []) + apt_cmd)
+        subprocess.run((["sudo"] if os.geteuid() != 0 else []) + ["apt-get", "install", "-y", *APT_DEPS])
+        missing_bins = [b for b in ("java", "curl", "unzip") if not have(b)]
+    if missing_bins:
+        warn("missing host tools: " + ", ".join(missing_bins))
+        print("    install with: sudo apt-get install -y " + " ".join(APT_DEPS))
+        if "java" in missing_bins:
+            die("Java is required for the Android SDK tools")
+
+    sdk.mkdir(parents=True, exist_ok=True)
+    avd_home.mkdir(parents=True, exist_ok=True)
+
+    install_cmdline_tools(sdk)
+    sdk_licenses(sdk, avd_home)
+    sdk_install_packages(sdk, avd_home, ["platform-tools", "emulator", image_pkg(api, tag, abi)])
+
+    cfg.update({
+        "sdk_root": str(sdk),
+        "avd_home": str(avd_home),
+        "api": api,
+        "tag": tag,
+        "abi": abi,
+        "device": device,
+        "default_avd": avd_name,
+    })
+    save_cfg_file(cfg)
+    write_env_files(cfg)
+
+    if do_avd:
+        if avd_ini(avd_home, avd_name).exists():
+            ok(f"AVD '{avd_name}' already exists")
+        else:
+            create_avd(sdk, avd_home, avd_name, api, tag, abi, device,
+                       DEFAULT_RAM, DEFAULT_CORES, DEFAULT_DISK, "host", force=False)
+        if tag == "google_apis_playstore":
+            warn("google_apis_playstore images are signed (user) builds: `adb root` is not available.")
+
+    shortcuts = []
+    if not getattr(args, "no_desktop_shortcuts", False):
+        shortcuts = create_desktop_shortcuts()
+
+    print()
+    info("Setup complete.")
+    print(f"  SDK root : {sdk}")
+    print(f"  AVD home : {avd_home}")
+    print(f"  AVD      : {avd_name}  (Android {api}, {tag}, {abi})")
+    if shortcuts:
+        print(f"  Desktop  : {', '.join(p.name for p in shortcuts)}")
+    print()
+    print("  Open GUI : rootemu gui        (or click the RootEmu Device Manager icon)")
+    print("  Quick    : rootemu gui --start  (opens the GUI and boots the default AVD)")
+    print("  CLI      : rootemu start " + avd_name)
+    print("  Status   : rootemu status")
+    print("  Terminal : rootemu menu       (fallback if no display)")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# AVD management
+# --------------------------------------------------------------------------- #
+def tune_avd_config(avd_dir_path: Path, ram: str | None, cores: str | None,
+                    disk: str | None, gpu_mode: str | None) -> None:
+    cfg_path = avd_dir_path / "config.ini"
+    if not cfg_path.exists():
+        return
+    data = read_ini(cfg_path)
+    if ram:
+        data["hw.ramSize"] = str(ram)
+    if cores:
+        data["hw.cpu.ncore"] = str(cores)
+    if disk:
+        data["disk.dataPartition.size"] = str(disk)
+    if gpu_mode:
+        data["hw.gpu.enabled"] = "yes"
+        data["hw.gpu.mode"] = str(gpu_mode)
+    data["hw.keyboard"] = "yes"
+    data["showDeviceFrame"] = "no"
+    data.setdefault("hw.gpu.enabled", "yes")
+    data.setdefault("hw.gpu.mode", "host")
+    write_ini(cfg_path, data)
+
+
+def create_avd(sdk: Path, avd_home: Path, name: str, api: str, tag: str, abi: str,
+               device: str, ram: str | None, cores: str | None, disk: str | None,
+               gpu_mode: str | None, force: bool = False) -> None:
+    avdmanager = tool_path(sdk, "avdmanager")
+    if not avdmanager:
+        die("avdmanager not found (run: rootemu setup)")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        die("AVD name may only contain letters, digits, '.', '_' and '-'")
+    exists = avd_ini(avd_home, name).exists()
+    if exists and not force:
+        die(f"AVD '{name}' already exists (use --force to recreate)")
+    if not image_installed(sdk, api, tag, abi):
+        info(f"system image {image_pkg(api, tag, abi)} not installed; installing it now")
+        sdk_licenses(sdk, avd_home)
+        sdk_install_packages(sdk, avd_home, [image_pkg(api, tag, abi)])
+    else:
+        ensure_image_package_xml(sdk, api, tag, abi)
+    avd_home.mkdir(parents=True, exist_ok=True)
+    env = sdk_env(sdk, avd_home)
+    cmd = [avdmanager, "create", "avd", "-n", name, "-k", image_pkg(api, tag, abi), "-d", device]
+    if force:
+        cmd.insert(2, "--force")
+    cp = run(cmd, env=env, input_text="no\n", timeout=180)
+    if cp.returncode != 0:
+        out = ((cp.stdout or "") + "\n" + (cp.stderr or "")).strip()
+        die(f"avdmanager failed to create '{name}':\n{out}")
+    d = avd_dir(avd_home, name)
+    if not d.exists():
+        # some avdmanager versions put it under ~/.android/avd despite env
+        alt = Path.home() / ".android" / "avd" / f"{name}.avd"
+        if alt.exists() and alt.resolve() != (d.resolve() if d.exists() else d):
+            d = alt
+    tune_avd_config(d, ram, cores, disk, gpu_mode)
+    ok(f"created AVD '{name}' ({device}, Android {api}, {tag}, {abi})")
+    if tag == "google_apis_playstore":
+        warn("Play Store image: signed user build — `adb root` will NOT work. Use --image google_apis for root.")
+
+
+def list_avds_detailed(sdk: Path, avd_home: Path) -> list[dict]:
+    running = emulator_map(sdk)
+    avds: list[dict] = []
+    if not avd_home.exists():
+        return avds
+    for ini in sorted(avd_home.glob("*.ini")):
+        name = ini.stem
+        ini_data = read_ini(ini)
+        d = Path(ini_data.get("path", str(avd_dir(avd_home, name))))
+        cfg = read_ini(d / "config.ini")
+        sysdir = cfg.get("image.sysdir.1", "")
+        m = re.search(r"android-([^/]+)/([^/]+)/([^/]+)", sysdir)
+        api = m.group(1) if m else cfg.get("target", "?").replace("android-", "")
+        tag = cfg.get("tag.id") or (m.group(2) if m else "?")
+        abi = cfg.get("abi.type") or (m.group(3) if m else "?")
+        avds.append({
+            "name": name,
+            "path": d,
+            "api": api,
+            "tag": tag,
+            "abi": abi,
+            "device": cfg.get("hw.device.name", "?"),
+            "ram": cfg.get("hw.ramSize", "?"),
+            "cores": cfg.get("hw.cpu.ncore", "?"),
+            "disk": cfg.get("disk.dataPartition.size", "?"),
+            "lcd": f"{cfg.get('hw.lcd.width', '?')}x{cfg.get('hw.lcd.height', '?')}",
+            "gpu": cfg.get("hw.gpu.mode", "?"),
+            "rootable": tag != "google_apis_playstore",
+            "serial": running.get(name),
+            "size_mb": dir_size_mb(d),
+        })
+    return avds
+
+
+def dir_size_mb(p: Path) -> int:
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(p):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total // (1024 * 1024)
+
+
+def print_avd_table(avds: list[dict]) -> None:
+    if not avds:
+        print("  (no AVDs yet — create one with: rootemu create myphone)")
+        return
+    print(f"  {'NAME':<14} {'ANDROID':<8} {'IMAGE':<20} {'DEVICE':<12} {'RAM':>5} {'CPU':>4} {'LCD':<10} {'ROOT':<5} {'SIZE':>6}  STATE")
+    for a in avds:
+        state = f"running ({a['serial']})" if a["serial"] else "stopped"
+        root = "yes" if a["rootable"] else "no"
+        print(f"  {a['name']:<14} {a['api']:<8} {a['tag'] + '/' + a['abi']:<20} {a['device']:<12} "
+              f"{str(a['ram']):>5} {str(a['cores']):>4} {a['lcd']:<10} {root:<5} "
+              f"{str(a['size_mb']) + 'M':>6}  {state}")
+
+
+def cmd_list(args) -> int:
+    sdk, avd_home = require_sdk(args)
+    avds = list_avds_detailed(sdk, avd_home)
+    info(f"AVDs in {avd_home}")
+    print_avd_table(avds)
+    return 0
+
+
+def cmd_create(args) -> int:
+    sdk, avd_home = require_sdk(args)
+    cfg = load_cfg_file()
+    api = args.api or cfg.get("api") or DEFAULT_API
+    tag = args.image or cfg.get("tag") or DEFAULT_TAG
+    abi = args.abi or cfg.get("abi") or DEFAULT_ABI
+    device = args.device or cfg.get("device") or DEFAULT_DEVICE
+    create_avd(sdk, avd_home, args.name, api, tag, abi, device,
+               args.ram, args.cores, args.disk, args.gpu, force=args.force)
+    print(f"\n  Start: rootemu start {args.name}")
+    return 0
+
+
+def cmd_delete(args) -> int:
+    sdk, avd_home = require_sdk(args)
+    name = args.name
+    if not avd_ini(avd_home, name).exists():
+        die(f"no such AVD: {name}")
+    if emulator_map(sdk).get(name):
+        die(f"AVD '{name}' is running — stop it first: rootemu stop {name}")
+    avdmanager = tool_path(sdk, "avdmanager")
+    if avdmanager:
+        run([avdmanager, "delete", "avd", "-n", name], env=sdk_env(sdk, avd_home), input_text="no\n")
+    if avd_ini(avd_home, name).exists() or avd_dir(avd_home, name).exists():
+        try:
+            ini = avd_ini(avd_home, name)
+            if ini.exists():
+                d = read_ini(ini).get("path")
+                ini.unlink()
+                if d and Path(d).exists():
+                    shutil.rmtree(d, ignore_errors=True)
+            if avd_dir(avd_home, name).exists():
+                shutil.rmtree(avd_dir(avd_home, name), ignore_errors=True)
+        except Exception as exc:
+            warn(f"cleanup issues: {exc}")
+    ok(f"deleted AVD '{name}'")
+    return 0
+
+
+def cmd_wipe(args) -> int:
+    """Factory-reset an AVD (keeps the AVD definition, removes user data + snapshots)."""
+    sdk, avd_home = require_sdk(args)
+    name = args.name
+    if not avd_ini(avd_home, name).exists():
+        die(f"no such AVD: {name}")
+    if emulator_map(sdk).get(name):
+        die(f"AVD '{name}' is running — stop it first: rootemu stop {name}")
+    d = avd_dir(avd_home, name)
+    removed = 0
+    for pat in ("userdata-qemu.img*", "userdata.img*", "cache.img*", "encryptionkey.img*",
+                "sdcard.img*", "multiinstance.lock", "hardware-qemu.ini*", "*.lock"):
+        for f in d.glob(pat):
+            try:
+                if f.is_dir():
+                    shutil.rmtree(f)
+                else:
+                    f.unlink()
+                removed += 1
+            except OSError:
+                pass
+    snap = d / "snapshots"
+    if snap.exists():
+        shutil.rmtree(snap, ignore_errors=True)
+    ok(f"wiped data and snapshots for '{name}' ({removed} files); next start is a clean boot")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# ADB / emulator process helpers
+# --------------------------------------------------------------------------- #
+def adb_base(sdk: Path) -> list[str]:
+    adb = tool_path(sdk, "adb")
+    if not adb:
+        die("adb not found (run: rootemu setup)")
+    return [str(adb)]
+
+
+def adb_cmd(sdk: Path, *args, serial: str | None = None, timeout: int | None = 30):
+    cmd = adb_base(sdk)
+    if serial:
+        cmd += ["-s", serial]
+    cmd += list(args)
+    return run(cmd, env=sdk_env(sdk), timeout=timeout)
+
+
+def adb_shell(sdk: Path, serial: str, *args, timeout: int | None = 30):
+    return adb_cmd(sdk, "shell", *args, serial=serial, timeout=timeout)
+
+
+def emulator_map(sdk: Path) -> dict[str, str]:
+    """Map running AVD name -> adb serial."""
+    result: dict[str, str] = {}
+    adb = tool_path(sdk, "adb")
+    if not adb:
+        return result
+    cp = run([str(adb), "devices"], env=sdk_env(sdk), timeout=15)
+    if cp.returncode != 0:
+        return result
+    for line in (cp.stdout or "").splitlines()[1:]:
+        parts = line.split()
+        if not parts or not parts[0].startswith("emulator-"):
+            continue
+        serial = parts[0]
+        state = parts[1] if len(parts) > 1 else ""
+        if state not in ("device", "offline"):
+            continue
+        cp2 = run([str(adb), "-s", serial, "emu", "avd", "name"], env=sdk_env(sdk), timeout=10)
+        out = (cp2.stdout or "").strip().splitlines()
+        if out:
+            name = out[0].strip()
+            if name and name != "OK":
+                result[name] = serial
+    return result
+
+
+def emulator_pid(avd: str) -> int | None:
+    """Find the emulator/QEMU process PID for an AVD (Linux /proc scan)."""
+    proc = Path("/proc")
+    for p in proc.iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            raw = (p / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        args = [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+        if not args:
+            continue
+        cmd0 = os.path.basename(args[0])
+        if not (cmd0.startswith("qemu-system") or cmd0 == "emulator"):
+            continue
+        for i, a in enumerate(args):
+            if a == "-avd" and i + 1 < len(args) and args[i + 1] == avd:
+                return int(p.name)
+    return None
+
+
+def pid_cmdline(pid: int) -> list[str]:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def resolve_serial(sdk: Path, avd: str | None) -> tuple[str, str]:
+    running = emulator_map(sdk)
+    if avd:
+        if avd in running:
+            return avd, running[avd]
+        die(f"AVD '{avd}' is not running. Start it with: rootemu start {avd}")
+    if not running:
+        die("no emulator is running. Start one with: rootemu start")
+    if len(running) > 1:
+        names = ", ".join(running)
+        die(f"multiple emulators are running ({names}); specify one, e.g. rootemu ... {next(iter(running))}")
+    name, serial = next(iter(running.items()))
+    return name, serial
+
+
+def pick_port(sdk: Path, avd: str) -> int:
+    used: set[int] = set()
+    # ports held by running emulator/QEMU processes (more reliable than a stale adb list)
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            raw = (p / "cmdline").read_bytes()
+        except OSError:
+            continue
+        args = [a.decode(errors="replace") for a in raw.split(b"\0") if a]
+        if not args:
+            continue
+        c0 = os.path.basename(args[0])
+        if not (c0.startswith("qemu-system") or c0 == "emulator"):
+            continue
+        if "-port" in args:
+            try:
+                used.add(int(args[args.index("-port") + 1]))
+            except Exception:
+                pass
+        elif "-avd" in args:
+            used.add(5554)
+    port = 5554
+    while port <= 5680:
+        if port not in used:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(0.15)
+            try:
+                in_use = s.connect_ex(("127.0.0.1", port)) == 0
+            except OSError:
+                in_use = False
+            finally:
+                s.close()
+            if not in_use:
+                return port
+        port += 2
+    die("no free emulator ports (5554-5680 all in use)")
+
+
+def wait_boot(sdk: Path, serial: str, timeout: int = 300, quiet: bool = False) -> bool:
+    adb = str(tool_path(sdk, "adb"))
+    env = sdk_env(sdk)
+    t0 = time.time()
+    try:
+        subprocess.run([adb, "-s", serial, "wait-for-device"], env=env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False
+    while time.time() - t0 < timeout:
+        cp = run([adb, "-s", serial, "shell", "getprop", "sys.boot_completed"], env=env, timeout=10)
+        if (cp.stdout or "").strip() == "1":
+            return True
+        if not quiet:
+            sys.stdout.write(".")
+            sys.stdout.flush()
+        time.sleep(2)
+    if not quiet:
+        print()
+    return False
+
+
+def enable_root(sdk: Path, serial: str, quiet: bool = False) -> bool:
+    cp = adb_cmd(sdk, "root", serial=serial, timeout=20)
+    out = ((cp.stdout or "") + (cp.stderr or "")).strip()
+    if "cannot run as root" in out or "not allowed" in out:
+        if not quiet:
+            warn("image is not rootable (signed user build) — use a google_apis or default image")
+        return False
+    time.sleep(2)
+    adb_cmd(sdk, "wait-for-device", serial=serial, timeout=30)
+    # wait for the shell to come back after adbd restarts
+    for _ in range(30):
+        cp = adb_shell(sdk, serial, "id", "-u", timeout=10)
+        if (cp.stdout or "").strip() == "0":
+            return True
+        time.sleep(1)
+    return False
+
+
+APP_ROOT_HELPERS = ("su", "rootemu-sud")
+
+
+def find_rootfs_dir() -> Path | None:
+    """Locate the bundled Android root helpers (su + rootemu-sud binaries)."""
+    candidates: list[Path] = []
+    env = os.environ.get("ROOTEMU_ROOTFS")
+    if env:
+        candidates.append(Path(env))
+    here = Path(__file__).resolve().parent
+    candidates += [here / "rootfs", Path("/usr/share/rootemu/rootfs"),
+                   Path("/usr/local/share/rootemu/rootfs")]
+    for c in candidates:
+        try:
+            if all((c / name).exists() for name in APP_ROOT_HELPERS):
+                return c
+        except OSError:
+            continue
+    return None
+
+
+def _device_has_app_root(sdk: Path, serial: str) -> bool:
+    cp = adb_shell(sdk, serial, "ls /system/bin/su /system/bin/rootemu-sud", timeout=10)
+    return cp.returncode == 0
+
+
+def _install_root_helpers(sdk: Path, serial: str, rootfs: Path, quiet: bool = False) -> bool:
+    """Push su + rootemu-sud into /system/bin of a writable-system AVD."""
+    cp = adb_cmd(sdk, "remount", serial=serial, timeout=60)
+    out = ((cp.stdout or "") + (cp.stderr or "")).strip()
+    if "Now reboot" in out or "reboot your device" in out.lower():
+        if not quiet:
+            info("rebooting once so the writable-system overlay is applied ...")
+        adb_cmd(sdk, "reboot", serial=serial, timeout=20)
+        time.sleep(5)
+        if not wait_boot(sdk, serial, timeout=300, quiet=True):
+            if not quiet:
+                fail("device did not come back after reboot")
+            return False
+        enable_root(sdk, serial, quiet=True)
+        cp = adb_cmd(sdk, "remount", serial=serial, timeout=60)
+        out = ((cp.stdout or "") + (cp.stderr or "")).strip()
+    ok_remount = ("Remount succeeded" in out or "remounted" in out.lower()
+                  or "already" in out.lower())
+    if not ok_remount:
+        if not quiet:
+            warn("could not remount /system read-write for app root installation")
+        return False
+    for name in APP_ROOT_HELPERS:
+        cp = adb_cmd(sdk, "push", str(rootfs / name), f"/system/bin/{name}",
+                     serial=serial, timeout=60)
+        if cp.returncode != 0:
+            if not quiet:
+                warn(f"failed to push {name} to the emulator")
+            return False
+    adb_shell(
+        sdk, serial,
+        "chown 0:0 /system/bin/su /system/bin/rootemu-sud; "
+        "chmod 755 /system/bin/su /system/bin/rootemu-sud; "
+        "chcon u:object_r:su_exec:s0 /system/bin/su /system/bin/rootemu-sud 2>/dev/null || true",
+        timeout=30,
+    )
+    return _device_has_app_root(sdk, serial)
+
+
+def ensure_app_root(sdk: Path, serial: str, quiet: bool = False) -> bool:
+    """Make `su` work for Android apps (Root Checker, terminal apps, Frida helpers).
+
+    The rootable AVD runs with -writable-system; /system/bin/su is a tiny client
+    that passes the caller's stdio to rootemu-sud, a uid-0 daemon outside the
+    app seccomp filter.  SELinux is set permissive so app processes may execute su.
+    """
+    if (adb_shell(sdk, serial, "id", "-u", timeout=10).stdout or "").strip() != "0":
+        return False
+    adb_shell(sdk, serial, "setenforce 0", timeout=10)
+    rootfs = find_rootfs_dir()
+    if rootfs is None:
+        if not quiet:
+            warn("app root helpers (rootfs/su, rootfs/rootemu-sud) not found")
+        return False
+    if not _device_has_app_root(sdk, serial):
+        if not quiet:
+            info("installing app root helpers (su + rootemu-sud) ...")
+        if not _install_root_helpers(sdk, serial, rootfs, quiet=quiet):
+            if not quiet:
+                warn("app root helper installation failed")
+            return False
+    # Restart the daemon cleanly on every boot / quick-boot restore.
+    daemon_cmd = (
+        "killall rootemu-sud 2>/dev/null; rm -f /data/local/tmp/rootemu-su.sock; "
+        "nohup /system/bin/rootemu-sud </dev/null >/dev/null 2>&1 &"
+    )
+    adb_shell(sdk, serial, daemon_cmd, timeout=15)
+    time.sleep(1)
+    cp = adb_shell(sdk, serial, "ls /data/local/tmp/rootemu-su.sock", timeout=10)
+    if cp.returncode != 0:
+        if not quiet:
+            warn("app root daemon did not start (is the AVD running with --writable-system?)")
+        return False
+    cp = adb_shell(sdk, serial, "su -c id", timeout=10)
+    working = "uid=0" in ((cp.stdout or "") + (cp.stderr or ""))
+    if not working and not quiet:
+        warn("app root self-test failed (su -c id)")
+    return working
+
+
+def foreground_serial_for_pid(pid: int) -> str:
+    args = pid_cmdline(pid)
+    port = "5554"
+    if "-port" in args:
+        try:
+            port = args[args.index("-port") + 1]
+        except Exception:
+            pass
+    return f"emulator-{port}"
+
+
+def gpu_default(headless: bool) -> str:
+    if headless:
+        return "swiftshader_indirect"
+    gpu_ok, _ = detect_gpu()
+    return "host" if gpu_ok else "swiftshader_indirect"
+
+
+def emulator_launch(sdk: Path, avd_home: Path, avd: str, *, headless: bool = False,
+                    gpu: str = "auto", ram: str | None = None, cores: str | None = None,
+                    cold: bool = False, snapshot: str | None = None, writable: bool = False,
+                    no_audio: bool = True, no_boot_anim: bool = True, port: int | None = None,
+                    foreground: bool = False, no_wait: bool = False, quiet: bool = False) -> int:
+    emulator = tool_path(sdk, "emulator")
+    if not emulator:
+        die("Android Emulator not found (run: rootemu setup)")
+    if not avd_ini(avd_home, avd).exists():
+        die(f"no such AVD: {avd} (list with: rootemu list)")
+    if cold and snapshot:
+        die("--cold and --snapshot are mutually exclusive")
+    existing = emulator_map(sdk).get(avd)
+    if existing:
+        if not quiet:
+            ok(f"'{avd}' is already running on {existing}")
+        return 0
+    if port is None:
+        port = pick_port(sdk, avd)
+    serial = f"emulator-{port}"
+    gpu_mode = gpu_default(headless) if gpu in (None, "auto") else gpu
+    cmd = [str(emulator), "-avd", avd, "-port", str(port), "-gpu", gpu_mode]
+    if no_boot_anim:
+        cmd += ["-no-boot-anim"]
+    if no_audio:
+        cmd += ["-no-audio"]
+    if headless:
+        cmd += ["-no-window"]
+    if writable:
+        cmd += ["-writable-system"]
+    if ram:
+        cmd += ["-memory", str(ram)]
+    if cores:
+        cmd += ["-cores", str(cores)]
+    if cold:
+        cmd += ["-no-snapshot"]
+    else:
+        if snapshot:
+            cmd += ["-snapshot", snapshot]
+        if writable:
+            # Keep the saved quick-boot snapshot intact on exit.  The emulator can refuse
+            # to save or corrupt default_boot when a Vulkan/WebView app has been running;
+            # snapshots are instead written explicitly (or auto-created once after boot).
+            cmd += ["-no-snapshot-save"]
+    # default (neither --cold nor --snapshot): quick-boot using the AVD's default_boot snapshot
+
+    env = sdk_env(sdk, avd_home)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = STATE_DIR / f"emulator-{avd}.log"
+
+    if not quiet:
+        info(f"starting '{avd}' on {serial} (gpu={gpu_mode}, "
+             f"{'quick-boot' if not cold else 'cold boot'}{', headless' if headless else ''}) ...")
+    logfh = open(log_path, "wb")
+    proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=logfh,
+                            stderr=subprocess.STDOUT, start_new_session=not foreground)
+    state = {
+        "avd": avd, "pid": proc.pid, "port": port, "serial": serial,
+        "writable_system": bool(writable), "started": time.time(), "log": str(log_path),
+        "cmd": cmd,
+    }
+    try:
+        (STATE_DIR / f"running-{avd}.json").write_text(json.dumps(state, indent=2))
+    except Exception:
+        pass
+    if foreground:
+        rc = proc.wait()
+        return rc
+    if no_wait:
+        if not quiet:
+            ok(f"launched pid {proc.pid}; log: {log_path}")
+            print(f"  serial: {serial}  (wait for boot, then: adb -s {serial} root)")
+        return 0
+
+    t0 = time.time()
+    if not quiet:
+        print("  waiting for Android to boot ", end="", flush=True)
+    booted = wait_boot(sdk, serial, timeout=420, quiet=quiet)
+    if not booted:
+        # is the process still alive?
+        if proc.poll() is not None:
+            tail = tail_file(log_path, 12)
+            fail(f"emulator exited during boot (rc={proc.returncode})\n{tail}")
+        else:
+            fail(f"boot timed out after 420s — check {log_path}")
+        return 1
+    if not quiet:
+        print(" ok", flush=True)
+    rooted = enable_root(sdk, serial, quiet=quiet)
+    app_root = ensure_app_root(sdk, serial, quiet=quiet) if rooted else False
+    # First boot without an existing quick-boot snapshot: create one right away
+    # (before any heavy/Vulkan app runs, when the emulator can still save state).
+    quick_snap = False
+    snap_dir = avd_dir(avd_home, avd) / "snapshots" / "default_boot"
+    try:
+        valid_quick = ((snap_dir / "ram.bin").stat().st_size > 1_000_000 and
+                       (snap_dir / "snapshot.pb").stat().st_size > 100)
+    except OSError:
+        valid_quick = False
+    if (rooted and app_root and not cold and snapshot is None and not no_wait
+            and not valid_quick):
+        cp_snap = adb_cmd(sdk, "emu", "avd", "snapshot", "save", "default_boot",
+                          serial=serial, timeout=300)
+        snap_out = ((cp_snap.stdout or "") + (cp_snap.stderr or "")).strip()
+        quick_snap = "OK" in snap_out
+        if quick_snap and not quiet:
+            ok("saved quick-boot snapshot 'default_boot'")
+    dt = time.time() - t0
+    if not quiet:
+        rel = (adb_shell(sdk, serial, "getprop", "ro.build.version.release").stdout or "").strip()
+        sdkv = (adb_shell(sdk, serial, "getprop", "ro.build.version.sdk").stdout or "").strip()
+        btype = (adb_shell(sdk, serial, "getprop", "ro.build.type").stdout or "").strip()
+        ok(f"booted in {dt:.1f}s — Android {rel} (API {sdkv}), {btype}, "
+           f"shell uid {'0 (root)' if rooted else '2000 (adb)'}"
+           + (", app root ready (su)" if app_root else ""))
+        print(f"  serial : {serial}")
+        print(f"  log    : {log_path}")
+    return 0
+
+
+def tail_file(path: Path, lines: int = 10) -> str:
+    try:
+        data = path.read_text(errors="replace").splitlines()
+        return "\n".join(data[-lines:])
+    except Exception:
+        return ""
+
+
+def cmd_start(args) -> int:
+    sdk, avd_home = require_sdk(args)
+    avd = args.avd or load_cfg_file().get("default_avd") or DEFAULT_AVD
+    if not avd_ini(avd_home, avd).exists():
+        avds = list_avds_detailed(sdk, avd_home)
+        if len(avds) == 1:
+            avd = avds[0]["name"]
+        else:
+            die(f"no such AVD: {avd} (list with: rootemu list)")
+    tag_info = read_ini(avd_dir(avd_home, avd) / "config.ini").get("tag.id", "")
+    # Rootable (userdebug) AVDs always run with -writable-system so the su/rootemu-sud
+    # overlay persists and apps (Root Checker, terminal, Frida helpers) can get root.
+    writable = args.writable or tag_info != "google_apis_playstore"
+    if tag_info == "google_apis_playstore" and args.writable:
+        warn("Play Store image cannot be rooted/remounted writable")
+    return emulator_launch(
+        sdk, avd_home, avd,
+        headless=getattr(args, "headless", False) or getattr(args, "no_window", False),
+        gpu=args.gpu, ram=args.ram, cores=args.cores,
+        cold=args.cold or args.no_snapshot, snapshot=args.snapshot,
+        writable=writable, no_audio=not args.audio, no_boot_anim=not args.boot_anim,
+        port=args.port, foreground=args.foreground, no_wait=args.no_wait,
+    )
+
+
+def cmd_stop(args) -> int:
+    sdk, _avd_home = require_sdk(args)
+    running = emulator_map(sdk)
+    if args.avd:
+        if args.avd not in running:
+            die(f"AVD '{args.avd}' is not running")
+        targets = {args.avd: running[args.avd]}
+    else:
+        if not running:
+            info("no emulator is running")
+            return 0
+        targets = running
+    for name, serial in targets.items():
+        info(f"stopping '{name}' ({serial}) ...")
+        adb_cmd(sdk, "emu", "kill", serial=serial, timeout=20)
+        deadline = time.time() + 150
+        while time.time() < deadline:
+            if emulator_pid(name) is None:
+                break
+            time.sleep(1)
+        pid = emulator_pid(name)
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+                time.sleep(3)
+                if emulator_pid(name):
+                    os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        try:
+            (STATE_DIR / f"running-{name}.json").unlink()
+        except OSError:
+            pass
+        ok(f"stopped '{name}'")
+    return 0
+
+
+def cmd_status(args) -> int:
+    sdk, avd_home = require_sdk(args)
+    if args.avd:
+        serial = emulator_map(sdk).get(args.avd)
+        if not serial:
+            print(f"{args.avd}: stopped")
+            return 1
+        running = {args.avd: serial}
+    else:
+        running = emulator_map(sdk)
+    if not running:
+        print("no emulator is running")
+        return 1
+    print(f"  {'AVD':<14} {'SERIAL':<16} {'ANDROID':<8} {'API':<5} {'BUILD':<10} {'ROOT':<6} {'PID':<7} LOG")
+    for name, serial in running.items():
+        rel = (adb_shell(sdk, serial, "getprop", "ro.build.version.release").stdout or "?").strip()
+        api = (adb_shell(sdk, serial, "getprop", "ro.build.version.sdk").stdout or "?").strip()
+        bt = (adb_shell(sdk, serial, "getprop", "ro.build.type").stdout or "?").strip()
+        uid = (adb_shell(sdk, serial, "id", "-u").stdout or "?").strip()
+        pid = emulator_pid(name) or "-"
+        print(f"  {name:<14} {serial:<16} {rel:<8} {api:<5} {bt:<10} "
+              f"{('yes' if uid == '0' else 'no'):<6} {str(pid):<7} {STATE_DIR / ('emulator-' + name + '.log')}")
+    return 0
+
+
+def cmd_root(args) -> int:
+    sdk, _ = require_sdk(args)
+    name, serial = resolve_serial(sdk, args.avd)
+    cp = adb_cmd(sdk, "root", serial=serial, timeout=20)
+    out = ((cp.stdout or "") + (cp.stderr or "")).strip()
+    if out:
+        print(out)
+    time.sleep(2)
+    adb_cmd(sdk, "wait-for-device", serial=serial)
+    uid = (adb_shell(sdk, serial, "id").stdout or "").strip()
+    if uid.startswith("uid=0"):
+        ok(f"{name} ({serial}): root shell active — {uid}")
+        if ensure_app_root(sdk, serial):
+            ok(f"{name}: app root ready — `su` works for apps (Root Checker, terminal, Frida)")
+        return 0
+    fail(f"{name}: root not available ({uid or 'no shell'}) — Play Store images are not rootable")
+    return 1
+
+
+def cmd_rw(args) -> int:
+    sdk, _ = require_sdk(args)
+    name, serial = resolve_serial(sdk, args.avd)
+    pid = emulator_pid(name)
+    if not pid or "-writable-system" not in pid_cmdline(pid):
+        fail(f"'{name}' was not started with writable system support.\n"
+             f"  Restart it with: rootemu stop {name} && rootemu start {name} --writable-system")
+        return 1
+    cp = adb_cmd(sdk, "root", serial=serial, timeout=20)
+    time.sleep(2)
+    adb_cmd(sdk, "wait-for-device", serial=serial)
+    cp = adb_cmd(sdk, "remount", serial=serial, timeout=60)
+    out = ((cp.stdout or "") + (cp.stderr or "")).strip()
+    print(out)
+    if "Now reboot" in out or "reboot your device" in out.lower():
+        info("rebooting once so the writable-system overlay is applied ...")
+        adb_cmd(sdk, "reboot", serial=serial, timeout=20)
+        time.sleep(5)
+        print("  waiting for Android to boot ", end="", flush=True)
+        if not wait_boot(sdk, serial, timeout=300):
+            fail("device did not come back after reboot")
+            return 1
+        print(" ok", flush=True)
+        enable_root(sdk, serial)
+        cp = adb_cmd(sdk, "remount", serial=serial, timeout=60)
+        out = ((cp.stdout or "") + (cp.stderr or "")).strip()
+        print(out)
+    if "Remount succeeded" in out or "remounted" in out.lower():
+        ok(f"{name}: /system is writable")
+        return 0
+    fail(f"{name}: remount did not report success")
+    return 1
+
+
+def cmd_shell(args) -> int:
+    sdk, _ = require_sdk(args)
+    name, serial = resolve_serial(sdk, args.avd)
+    adb = str(tool_path(sdk, "adb"))
+    cmd = [adb, "-s", serial, "shell"] + list(args.command or [])
+    return subprocess.run(cmd, env=sdk_env(sdk)).returncode
+
+
+# --------------------------------------------------------------------------- #
+# Snapshots
+# --------------------------------------------------------------------------- #
+def parse_snapshot_list(sdk: Path, serial: str) -> list[dict]:
+    cp = adb_cmd(sdk, "emu", "avd", "snapshot", "list", serial=serial, timeout=20)
+    snaps: list[dict] = []
+    for line in (cp.stdout or "").splitlines():
+        s = line.strip()
+        # Snapshot rows look like:
+        # "-- default_boot   68M 2026-12-28 09:39:00 00:01:05.969"
+        # Ignore headers and messages such as "There is no snapshot available."
+        if not s.startswith("--"):
+            continue
+        parts = s.split()
+        if len(parts) >= 2:
+            kind = parts[0]
+            snap_id = parts[1]
+            size = ""
+            date = ""
+            m = re.search(r"(\d+(?:\.\d+)?[KMG])\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", s)
+            if m:
+                size, date = m.group(1), m.group(2)
+            snaps.append({"id": snap_id, "kind": kind, "size": size, "date": date, "raw": s})
+    return snaps
+
+
+def avd_snapshots_on_disk(avd_home: Path, avd: str) -> list[dict]:
+    d = avd_dir(avd_home, avd) / "snapshots"
+    snaps: list[dict] = []
+    if d.exists():
+        for sub in sorted(d.iterdir()):
+            if sub.is_dir():
+                snaps.append({"id": sub.name, "size_mb": dir_size_mb(sub)})
+    return snaps
+
+
+def cmd_snapshot(args) -> int:
+    sdk, avd_home = require_sdk(args)
+    sub = args.snap_cmd
+    if sub == "list":
+        avds = [args.avd] if args.avd else list(emulator_map(sdk).keys())
+        if not avds:
+            # show stopped AVDs' on-disk snapshots
+            avds = [a["name"] for a in list_avds_detailed(sdk, avd_home)]
+        running = emulator_map(sdk)
+        for avd in avds:
+            print(f"\n  {avd}:")
+            if avd in running:
+                snaps = parse_snapshot_list(sdk, running[avd])
+                if not snaps:
+                    print("    (no snapshots yet — save one with: rootemu snapshot save "
+                          f"{avd} <name>)")
+                for s in snaps:
+                    tag = "default (quick-boot)" if s["id"] in ("default_boot", "default-boot") else ""
+                    print(f"    {s['id']:<24} {s['size']:>8}  {s['date']:<20} {tag}".rstrip())
+            else:
+                on_disk = avd_snapshots_on_disk(avd_home, avd)
+                if not on_disk:
+                    print("    (none)")
+                for s in on_disk:
+                    print(f"    {s['id']:<24} {str(s['size_mb']) + 'M':>8}  (on disk; start the AVD to load)")
+        return 0
+    if not args.avd:
+        die("specify an AVD, e.g. rootemu snapshot " + sub + " rootphone " + (args.name or "<name>"))
+    name = args.avd
+    running = emulator_map(sdk)
+    serial = running.get(name)
+    if sub == "save":
+        if not serial:
+            die(f"AVD '{name}' is not running — start it first: rootemu start {name}")
+        if not args.name:
+            die("snapshot name required")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", args.name):
+            die("snapshot name may only contain letters, digits, '.', '_' and '-'")
+        info(f"saving snapshot '{args.name}' of '{name}' ...")
+        cp = adb_cmd(sdk, "emu", "avd", "snapshot", "save", args.name, serial=serial, timeout=300)
+        out = ((cp.stdout or "") + (cp.stderr or "")).strip()
+        if cp.returncode == 0 and "OK" in out:
+            ok(f"saved snapshot '{args.name}'")
+            print(f"  Boot it later: rootemu start {name} --snapshot {args.name}\n"
+                  f"  Or load it live: rootemu snapshot load {name} {args.name}")
+            return 0
+        fail(f"snapshot save failed: {out}")
+        return 1
+    if sub == "load":
+        if not serial:
+            die(f"AVD '{name}' is not running — start it first: rootemu start {name}")
+        if not args.name:
+            die("snapshot name required")
+        info(f"loading snapshot '{args.name}' into '{name}' ...")
+        cp = adb_cmd(sdk, "emu", "avd", "snapshot", "load", args.name, serial=serial, timeout=300)
+        out = ((cp.stdout or "") + (cp.stderr or "")).strip()
+        if "OK" in out or cp.returncode == 0:
+            ok(f"loaded snapshot '{args.name}'")
+            return 0
+        fail(f"snapshot load failed: {out}")
+        return 1
+    if sub == "delete":
+        if not args.name:
+            die("snapshot name required")
+        if serial:
+            cp = adb_cmd(sdk, "emu", "avd", "snapshot", "delete", args.name, serial=serial, timeout=60)
+            out = ((cp.stdout or "") + (cp.stderr or "")).strip()
+            if "OK" in out:
+                ok(f"deleted snapshot '{args.name}'")
+                return 0
+            warn(f"live delete returned: {out}")
+        snap_dir = avd_dir(avd_home, name) / "snapshots" / args.name
+        if snap_dir.exists():
+            shutil.rmtree(snap_dir, ignore_errors=True)
+            ok(f"deleted snapshot directory '{args.name}'")
+            return 0
+        fail(f"snapshot '{args.name}' not found")
+        return 1
+    return 0
+
+
+def cmd_wipe_snapshot_alias(args):
+    return cmd_wipe(args)
+
+
+# --------------------------------------------------------------------------- #
+# SDK package commands
+# --------------------------------------------------------------------------- #
+def cmd_sdk(args) -> int:
+    sdk, avd_home = require_sdk(args)
+    sdkmanager = tool_path(sdk, "sdkmanager")
+    if not sdkmanager:
+        die("sdkmanager not found (run: rootemu setup)")
+    env = sdk_env(sdk, avd_home)
+    sub = args.sdk_cmd
+    if sub == "licenses":
+        sdk_licenses(sdk, avd_home)
+        return 0
+    if sub == "list":
+        if args.available:
+            cp = run([sdkmanager, "--list"], env=env, timeout=120)
+        else:
+            cp = run([sdkmanager, "--list_installed"], env=env, timeout=120)
+        out = (cp.stdout or "")
+        filt = (args.filter or "").lower()
+        for line in out.splitlines():
+            if line.strip().startswith("Tip:"):
+                continue
+            if filt and filt not in line.lower():
+                continue
+            print(line)
+        return 0
+    if sub in ("install", "update"):
+        pkgs = list(args.packages or [])
+        if not pkgs:
+            if sub == "update":
+                pkgs = ["platform-tools", "emulator"]
+            else:
+                die("specify package names or aliases (e.g. image-37.2, emulator, platform-tools)")
+        resolved = []
+        for p in pkgs:
+            if p.startswith("image-"):
+                api = p.split("image-", 1)[1]
+                resolved.append(image_pkg(api, DEFAULT_TAG, DEFAULT_ABI))
+            elif p == "image":
+                resolved.append(image_pkg(DEFAULT_API, DEFAULT_TAG, DEFAULT_ABI))
+            else:
+                resolved.append(p)
+        sdk_install_packages(sdk, avd_home, resolved)
+        return 0
+    if sub == "path":
+        print(sdk)
+        return 0
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# Doctor / diagnostics
+# --------------------------------------------------------------------------- #
+def cmd_doctor(args) -> int:
+    cfg = load_cfg_file()
+    sdk = resolve_sdk(args, cfg)
+    avd_home = resolve_avd_home(args, cfg)
+    fails = 0
+    print(f"RootEmu {VERSION} — diagnostics")
+    print(f"  OS      : {platform.system()} {platform.release()} {platform.machine()}")
+    print(f"  Python  : {platform.python_version()}")
+    print()
+
+    def check(cond, good, bad, hard=True, extra=None):
+        nonlocal fails
+        if cond:
+            ok(good + (f" — {extra}" if extra else ""))
+        else:
+            if hard:
+                fails += 1
+                fail(bad + (f" — {extra}" if extra else ""))
+            else:
+                warn(bad + (f" — {extra}" if extra else ""))
+
+    check(platform.system() == "Linux" and platform.machine() in ("x86_64", "amd64"),
+          "Linux x86_64 host", "not a Linux x86_64 host", hard=False)
+    kvm_ok, kvm_msg = detect_kvm()
+    check(kvm_ok, kvm_msg, "KVM not available for your user", extra=None if kvm_ok else kvm_msg)
+    for b, hard in (("java", True), ("curl", True), ("unzip", True)):
+        check(have(b), f"{b} installed", f"{b} missing", hard=hard)
+    gpu_ok, gpu_msg = detect_gpu()
+    check(gpu_ok, f"GPU acceleration available ({gpu_msg})", "no GPU acceleration (software rendering fallback)",
+          hard=False)
+
+    # memory
+    try:
+        mem_kb = 0
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                mem_kb = int(line.split()[1])
+                break
+        gib = mem_kb / 1024 / 1024
+        check(gib >= 5, f"RAM: {gib:.1f} GiB total", f"low RAM: {gib:.1f} GiB (4+ GiB recommended)", hard=False)
+    except Exception:
+        pass
+
+    # SDK
+    check(_sdk_valid(str(sdk)), f"SDK command-line tools at {sdk}",
+          "SDK command-line tools not installed", extra=None if _sdk_valid(str(sdk)) else "run: rootemu setup")
+    if _sdk_valid(str(sdk)):
+        for name, rel in (("platform-tools", "adb"), ("emulator", "emulator/emulator")):
+            p = sdk / rel
+            if name == "platform-tools":
+                exists = tool_path(sdk, "adb") is not None
+            else:
+                exists = (sdk / "emulator" / "emulator").exists()
+            check(exists, f"{name} installed", f"{name} not installed", extra=None)
+        emu = sdk / "emulator" / "emulator"
+        if emu.exists():
+            cp = run([str(emu), "-version"], env=sdk_env(sdk), timeout=15)
+            first = (cp.stdout or "").splitlines()
+            ver = first[0] if first else ""
+            ok(ver.strip())
+            cp = run([str(emu), "-accel-check"], env=sdk_env(sdk), timeout=15)
+            acc = ((cp.stdout or "") + (cp.stderr or "")).strip().splitlines()
+            if acc:
+                chosen = next((ln for ln in acc if "KVM" in ln or "usable" in ln or "installed" in ln), acc[-1])
+                ok("acceleration: " + chosen.strip())
+        adb = tool_path(sdk, "adb")
+        if adb:
+            cp = run([str(adb), "version"], env=sdk_env(sdk), timeout=15)
+            lines = (cp.stdout or "").splitlines()
+            ok((lines[0] + " / " + lines[1]).strip() if len(lines) > 1 else (lines[0] if lines else "adb"))
+        # default image installed?
+        api = cfg.get("api") or DEFAULT_API
+        tag = cfg.get("tag") or DEFAULT_TAG
+        abi = cfg.get("abi") or DEFAULT_ABI
+        img_ok = image_installed(sdk, api, tag, abi)
+        check(img_ok, f"system image: {image_pkg(api, tag, abi)}",
+              f"system image missing: {image_pkg(api, tag, abi)}", extra=None if img_ok else "run: rootemu setup")
+    try:
+        avd_home.mkdir(parents=True, exist_ok=True)
+        testf = avd_home / ".write-test"
+        testf.write_text("x")
+        testf.unlink()
+        check(True, f"AVD directory writable: {avd_home}", "")
+    except Exception as exc:
+        check(False, "", f"AVD directory not writable: {avd_home}", extra=str(exc))
+
+    avds = list_avds_detailed(sdk, avd_home) if _sdk_valid(str(sdk)) else []
+    if avds:
+        ok(f"AVDs: {', '.join(a['name'] for a in avds)}")
+
+    print()
+    if fails:
+        print(f"  {fails} check(s) failed. Run `rootemu setup` or fix the items above.")
+        return 1
+    print("  All critical checks passed — ready to run Android emulators.")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# Interactive menu (Android Studio-style Device Manager for the terminal)
+# --------------------------------------------------------------------------- #
+def ask(prompt: str, default: str = "") -> str:
+    try:
+        val = input(f"{prompt}" + (f" [{default}]" if default else "") + ": ").strip()
+    except EOFError:
+        return default
+    return val or default
+
+
+def ask_yes(prompt: str, default: bool = True) -> bool:
+    d = "Y/n" if default else "y/N"
+    try:
+        val = input(f"{prompt} ({d}): ").strip().lower()
+    except EOFError:
+        return default
+    if not val:
+        return default
+    return val in ("y", "yes")
+
+
+class NS:
+    """Namespace helper for reusing command functions from the menu."""
+    def __init__(self, **kw):
+        self.sdk_root = None
+        self.avd_home = None
+        self.__dict__.update(kw)
+
+
+def menu_start():
+    sdk, avd_home = require_sdk(NS())
+    avds = list_avds_detailed(sdk, avd_home)
+    cfg = load_cfg_file()
+    default = cfg.get("default_avd") or DEFAULT_AVD
+    print("\n  Select AVD:")
+    for i, a in enumerate(avds, 1):
+        state = f"running {a['serial']}" if a["serial"] else "stopped"
+        print(f"    {i}) {a['name']:<14} Android {a['api']} {a['tag']} [{state}]")
+    choice = ask("  Number or name", default if any(a["name"] == default for a in avds) else (avds[0]["name"] if avds else ""))
+    if choice.isdigit():
+        idx = int(choice)
+        if not (1 <= idx <= len(avds)):
+            print("  invalid choice")
+            return
+        choice = avds[idx - 1]["name"]
+    if not choice:
+        print("  no AVD selected")
+        return
+    print("  Options: [1] quick boot (default)  [2] cold boot  [3] cold + headless  [4] headless quick")
+    mode = ask("  Boot mode", "1")
+    flags = NS(avd=choice, headless=mode in ("3", "4"), no_window=False,
+               gpu="auto", ram=None, cores=None,
+               cold=mode in ("2", "3"), no_snapshot=False, snapshot=None,
+               writable=ask_yes("  Writable /system (for CA certs, hosts)?", False),
+               audio=False, boot_anim=False, port=None, foreground=False,
+               no_wait=False, sdk_root=None, avd_home=None)
+    cmd_start(flags)
+
+
+def menu_create():
+    sdk, avd_home = require_sdk(NS())
+    cfg = load_cfg_file()
+    name = ask("  New AVD name", "myphone")
+    api = ask("  Android API level", cfg.get("api") or DEFAULT_API)
+    print("  Image types: google_apis (rootable + Google apps, recommended) / default (AOSP, rootable, smallest) / google_apis_playstore (no root)")
+    image = ask("  Image type", "google_apis")
+    device = ask("  Device profile", cfg.get("device") or DEFAULT_DEVICE)
+    ram = ask("  RAM in MB", DEFAULT_RAM)
+    cores = ask("  CPU cores", DEFAULT_CORES)
+    disk = ask("  Data partition size", DEFAULT_DISK)
+    print("  GPU: host (fast, needs Vulkan/GL) / swiftshader_indirect (software, safe) / auto")
+    gpu = ask("  GPU mode", "host")
+    create_avd(sdk, avd_home, name, api, image, "x86_64", device, ram, cores, disk, gpu)
+
+
+def menu_manage():
+    sdk, avd_home = require_sdk(NS())
+    avds = list_avds_detailed(sdk, avd_home)
+    if not avds:
+        print("  no AVDs — create one first")
+        return
+    print("\n  AVDs:")
+    print_avd_table(avds)
+    name = ask("  AVD name")
+    if not name or not any(a["name"] == name for a in avds):
+        print("  unknown AVD")
+        return
+    print("  [1] Start  [2] Stop  [3] adb root  [4] Make /system writable (rw)")
+    print("  [5] Wipe data (factory reset)  [6] Delete AVD  [7] Show snapshots")
+    act = ask("  Action", "1")
+    if act == "1":
+        menu_start()
+    elif act == "2":
+        cmd_stop(NS(avd=name, sdk_root=None, avd_home=None))
+    elif act == "3":
+        cmd_root(NS(avd=name, sdk_root=None, avd_home=None))
+    elif act == "4":
+        cmd_rw(NS(avd=name, sdk_root=None, avd_home=None))
+    elif act == "5":
+        if ask_yes(f"  Really wipe all data of {name}?", False):
+            cmd_wipe(NS(name=name, sdk_root=None, avd_home=None))
+    elif act == "6":
+        if ask_yes(f"  Really delete AVD {name}?", False):
+            cmd_delete(NS(name=name, sdk_root=None, avd_home=None))
+    elif act == "7":
+        cmd_snapshot(NS(snap_cmd="list", avd=name, name=None, sdk_root=None, avd_home=None))
+
+
+def menu_snapshots():
+    sdk, avd_home = require_sdk(NS())
+    running = emulator_map(sdk)
+    if not running:
+        avds = list_avds_detailed(sdk, avd_home)
+        print("  Start an AVD first to manage its live snapshots.")
+        for a in avds:
+            snaps = avd_snapshots_on_disk(avd_home, a["name"])
+            if snaps:
+                print(f"    {a['name']}: " + ", ".join(s["id"] for s in snaps))
+        return
+    print("  Running: " + ", ".join(f"{k} ({v})" for k, v in running.items()))
+    avd = ask("  AVD", next(iter(running)))
+    if avd not in running:
+        print("  not running")
+        return
+    cmd_snapshot(NS(snap_cmd="list", avd=avd, name=None, sdk_root=None, avd_home=None))
+    print("  [1] Save snapshot  [2] Load snapshot  [3] Delete snapshot")
+    act = ask("  Action", "1")
+    if act == "1":
+        nm = ask("  Snapshot name", "clean")
+        cmd_snapshot(NS(snap_cmd="save", avd=avd, name=nm, sdk_root=None, avd_home=None))
+    elif act == "2":
+        nm = ask("  Snapshot name")
+        if nm:
+            cmd_snapshot(NS(snap_cmd="load", avd=avd, name=nm, sdk_root=None, avd_home=None))
+    elif act == "3":
+        nm = ask("  Snapshot name")
+        if nm:
+            cmd_snapshot(NS(snap_cmd="delete", avd=avd, name=nm, sdk_root=None, avd_home=None))
+
+
+def menu_sdk():
+    sdk, avd_home = require_sdk(NS())
+    print("  [1] List installed  [2] List available  [3] Install package  [4] Update all  [5] Accept licenses")
+    act = ask("  Action", "1")
+    if act == "1":
+        cmd_sdk(NS(sdk_cmd="list", available=False, filter=None, packages=None, sdk_root=None, avd_home=None))
+    elif act == "2":
+        filt = ask("  Filter text (e.g. system-images;android-37.2)", "system-images;android-37")
+        cmd_sdk(NS(sdk_cmd="list", available=True, filter=filt, packages=None, sdk_root=None, avd_home=None))
+    elif act == "3":
+        pkg = ask("  Package or alias (e.g. image-37.2, platforms;android-37.2)")
+        if pkg:
+            cmd_sdk(NS(sdk_cmd="install", packages=[pkg], available=False, filter=None, sdk_root=None, avd_home=None))
+    elif act == "4":
+        cmd_sdk(NS(sdk_cmd="install", packages=["platform-tools", "emulator"], available=False, filter=None, sdk_root=None, avd_home=None))
+    elif act == "5":
+        sdk_licenses(sdk, avd_home)
+
+
+def cmd_menu(args) -> int:
+    while True:
+        print("\n" + "=" * 62)
+        print("  RootEmu — Android Emulator Device Manager")
+        print("=" * 62)
+        cfg = load_cfg_file()
+        sdk = resolve_sdk(args, cfg)
+        avd_home = resolve_avd_home(args, cfg)
+        if _sdk_valid(str(sdk)):
+            avds = list_avds_detailed(sdk, avd_home)
+            running = emulator_map(sdk)
+            print(f"  SDK: {sdk}")
+            print(f"  AVDs: {len(avds)}   Running: {', '.join(running) if running else 'none'}")
+        else:
+            print("  SDK not installed yet — run [7] Setup first")
+        print("  ----------------------------------------------------------")
+        print("   1) Start emulator (quick boot / cold / headless / rw)")
+        print("   2) Create new virtual device (AVD)")
+        print("   3) Manage AVDs (root / writable / wipe / delete)")
+        print("   4) Snapshots (save / load / list / delete)")
+        print("   5) SDK packages (list / install / update)")
+        print("   6) Doctor (check KVM, GPU, SDK, RAM)")
+        print("   7) Setup / repair everything")
+        print("   8) Show running emulators")
+        print("   0) Quit")
+        choice = ask("  Select", "0")
+        try:
+            if choice == "1":
+                menu_start()
+            elif choice == "2":
+                menu_create()
+            elif choice == "3":
+                menu_manage()
+            elif choice == "4":
+                menu_snapshots()
+            elif choice == "5":
+                menu_sdk()
+            elif choice == "6":
+                cmd_doctor(args)
+            elif choice == "7":
+                setup_all(NS(sdk_root=None, avd_home=None, api=None, image=None, abi=None,
+                             device=None, avd=None, no_avd=False, install_deps=False))
+            elif choice == "8":
+                cmd_status(NS(avd=None, sdk_root=None, avd_home=None))
+            elif choice in ("0", "q", "quit", "exit"):
+                return 0
+            else:
+                print("  invalid choice")
+        except SystemExit as exc:
+            if exc.code not in (0, None):
+                print("  (action failed — see message above)")
+        except KeyboardInterrupt:
+            print("\n  cancelled")
+        except Exception as exc:
+            fail(f"unexpected error: {exc}")
+
+
+def find_gui_script() -> Path | None:
+    """Locate the RootEmu graphical interface script."""
+    candidates: list[Path] = []
+    env = os.environ.get("ROOTEMU_GUI")
+    if env:
+        candidates.append(Path(env))
+    here = Path(__file__).resolve().parent
+    candidates += [here / "rootemu-gui", Path("/usr/bin/rootemu-gui"),
+                   Path("/usr/local/bin/rootemu-gui")]
+    found = shutil.which("rootemu-gui")
+    if found:
+        candidates.append(Path(found))
+    for c in candidates:
+        try:
+            if c.exists():
+                return c
+        except OSError:
+            continue
+    return None
+
+
+def has_display() -> bool:
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def cmd_gui(args) -> int:
+    gui = find_gui_script()
+    if gui is None:
+        fail("RootEmu GUI is not installed (rootemu-gui missing).\n"
+             "  Reinstall the rootemu package, or use the terminal menu: rootemu menu")
+        return 1
+    if not has_display():
+        fail("no graphical display found (DISPLAY / WAYLAND_DISPLAY unset).\n"
+             "  Use the terminal menu instead: rootemu menu")
+        return 1
+    cmd = [sys.executable, str(gui)]
+    if getattr(args, "start", False):
+        cmd.append("--start")
+    try:
+        return subprocess.run(cmd).returncode
+    except KeyboardInterrupt:
+        return 130
+
+
+def cmd_quickstart(args) -> int:
+    """One-click launcher used by the desktop shortcut: start the default AVD."""
+    sdk, avd_home = require_sdk(args)
+    cfg = load_cfg_file()
+    running = emulator_map(sdk)
+    if running:
+        avd = next(iter(running))
+        ok(f"emulator already running: {avd} ({running[avd]})")
+        return 0
+    avd = cfg.get("default_avd") or DEFAULT_AVD
+    if not avd_ini(avd_home, avd).exists():
+        avds = list_avds_detailed(sdk, avd_home)
+        if not avds:
+            die("no AVD exists yet — create one with: rootemu create rootphone")
+        avd = avds[0]["name"]
+    tag_info = read_ini(avd_dir(avd_home, avd) / "config.ini").get("tag.id", "")
+    return emulator_launch(sdk, avd_home, avd, writable=tag_info != "google_apis_playstore")
+
+
+# --------------------------------------------------------------------------- #
+# Argument parser
+# --------------------------------------------------------------------------- #
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog=APP,
+        description="RootEmu — lightweight, rootable Android emulator manager (Android Studio-style device manager for the terminal)",
+        epilog="Quick start: rootemu setup && rootemu start rootphone",
+    )
+    p.add_argument("--version", action="version", version=f"{APP} {VERSION}")
+    p.add_argument("--sdk-root", help="Android SDK root (default: auto-detect / ~/Android/Sdk)")
+    p.add_argument("--avd-home", help="AVD directory (default: ~/.android/avd)")
+    sub = p.add_subparsers(dest="command")
+
+    sp = sub.add_parser("setup", help="install SDK, emulator, Android 17 image and create the default rooted AVD")
+    sp.add_argument("--api", help=f"Android API level (default {DEFAULT_API})")
+    sp.add_argument("--image", choices=["google_apis", "default", "google_apis_playstore"],
+                    help=f"system image type (default {DEFAULT_TAG})")
+    sp.add_argument("--abi", default=None, help=f"ABI (default {DEFAULT_ABI})")
+    sp.add_argument("--device", help=f"device profile (default {DEFAULT_DEVICE})")
+    sp.add_argument("--avd", help=f"AVD name to create (default {DEFAULT_AVD})")
+    sp.add_argument("--no-avd", action="store_true", help="do not create an AVD")
+    sp.add_argument("--no-desktop-shortcuts", action="store_true",
+                    help="do not place launchers on ~/Desktop")
+    sp.add_argument("--install-deps", action="store_true", help="apt-get install missing host dependencies via sudo")
+    sp.set_defaults(func=setup_all)
+
+    sp = sub.add_parser("doctor", help="check KVM, GPU, SDK, Java, RAM and configuration")
+    sp.set_defaults(func=cmd_doctor)
+
+    sp = sub.add_parser("list", aliases=["ls", "devices"], help="list AVDs and whether they are running")
+    sp.set_defaults(func=cmd_list)
+
+    sp = sub.add_parser("create", help="create a new virtual device (AVD)")
+    sp.add_argument("name", help="AVD name")
+    sp.add_argument("--api", help=f"Android API level (default {DEFAULT_API})")
+    sp.add_argument("--image", choices=["google_apis", "default", "google_apis_playstore"],
+                    help="system image type (google_apis is rootable)")
+    sp.add_argument("--abi", help="ABI (x86_64)")
+    sp.add_argument("--device", help="device profile (e.g. pixel_10, pixel_8, medium_phone)")
+    sp.add_argument("--ram", help="RAM in MB (e.g. 3072)")
+    sp.add_argument("--cores", help="CPU cores (e.g. 4)")
+    sp.add_argument("--disk", help="data partition size (e.g. 6G)")
+    sp.add_argument("--gpu", choices=["host", "swiftshader_indirect", "angle_indirect", "auto"],
+                    help="GPU mode stored in the AVD config")
+    sp.add_argument("--force", action="store_true", help="overwrite an existing AVD of the same name")
+    sp.set_defaults(func=cmd_create)
+
+    sp = sub.add_parser("start", help="start an emulator (quick boot by default), wait for boot and enable root")
+    sp.add_argument("avd", nargs="?", help="AVD name (default: configured default AVD)")
+    sp.add_argument("--headless", "--no-window", dest="headless", action="store_true",
+                    help="run without a window (software GPU by default)")
+    sp.add_argument("--gpu", default="auto", help="host | swiftshader_indirect | angle_indirect | auto")
+    sp.add_argument("--ram", help="override RAM in MB for this run")
+    sp.add_argument("--cores", help="override CPU cores for this run")
+    sp.add_argument("--cold", action="store_true", help="cold boot (ignore snapshots)")
+    sp.add_argument("--no-snapshot", action="store_true", help="alias for --cold")
+    sp.add_argument("--snapshot", metavar="NAME", help="boot from a named snapshot (quick boot)")
+    sp.add_argument("--writable-system", dest="writable", action="store_true",
+                    help="enable the writable /system overlay (default for rootable AVDs; "
+                         "required for app root `su` and `rootemu rw`)")
+    sp.add_argument("--audio", action="store_true", help="enable audio (disabled by default for speed)")
+    sp.add_argument("--boot-anim", action="store_true", help="show the boot animation")
+    sp.add_argument("--port", type=int, help="ADB/emulator port (default: next free 5554+)")
+    sp.add_argument("--foreground", action="store_true", help="run in foreground")
+    sp.add_argument("--no-wait", action="store_true", help="return immediately after launching")
+    sp.set_defaults(func=cmd_start)
+
+    sp = sub.add_parser("stop", help="stop running emulator(s)")
+    sp.add_argument("avd", nargs="?", help="AVD name (default: all running)")
+    sp.set_defaults(func=cmd_stop)
+
+    sp = sub.add_parser("status", help="show running emulators, boot state and root status")
+    sp.add_argument("avd", nargs="?", help="AVD name")
+    sp.set_defaults(func=cmd_status)
+
+    sp = sub.add_parser("root", help="enable adb root on a running emulator")
+    sp.add_argument("avd", nargs="?", help="AVD name (optional if one is running)")
+    sp.set_defaults(func=cmd_root)
+
+    sp = sub.add_parser("rw", help="remount /system read-write (for system CA certs, hosts, etc.)")
+    sp.add_argument("avd", nargs="?", help="AVD name")
+    sp.set_defaults(func=cmd_rw)
+
+    sp = sub.add_parser("shell", help="open a root adb shell (or run one command)")
+    sp.add_argument("--avd", help="AVD name (optional if one emulator is running)")
+    sp.add_argument("command", nargs=argparse.REMAINDER, help="command to run (e.g. id, ls /system)")
+    sp.set_defaults(func=cmd_shell)
+
+    sp = sub.add_parser("snapshot", help="manage quick-boot snapshots (list/save/load/delete)")
+    ssub = sp.add_subparsers(dest="snap_cmd", required=True)
+    for nm, hlp in (("list", "list snapshots"), ("save", "save a snapshot"), ("load", "load a snapshot"),
+                    ("delete", "delete a snapshot")):
+        q = ssub.add_parser(nm, help=hlp)
+        q.add_argument("avd", nargs="?", help="AVD name")
+        if nm != "list":
+            q.add_argument("name", nargs="?", help="snapshot name")
+        q.set_defaults(func=cmd_snapshot)
+
+    sp = sub.add_parser("wipe", help="factory-reset an AVD (delete user data and snapshots)")
+    sp.add_argument("name", help="AVD name")
+    sp.set_defaults(func=cmd_wipe)
+
+    sp = sub.add_parser("delete", aliases=["rm"], help="delete an AVD")
+    sp.add_argument("name", help="AVD name")
+    sp.set_defaults(func=cmd_delete)
+
+    sp = sub.add_parser("sdk", help="SDK package manager (list/install/update/licenses/path)")
+    ssub = sp.add_subparsers(dest="sdk_cmd", required=True)
+    q = ssub.add_parser("list", help="list installed packages (or --available)")
+    q.add_argument("--available", action="store_true")
+    q.add_argument("--filter", help="only show lines containing this text")
+    q.set_defaults(func=cmd_sdk)
+    q = ssub.add_parser("install", help="install packages (aliases: image, image-37.2, emulator, platform-tools)")
+    q.add_argument("packages", nargs="+")
+    q.set_defaults(func=cmd_sdk)
+    q = ssub.add_parser("update", help="update platform-tools and emulator")
+    q.add_argument("packages", nargs="*")
+    q.set_defaults(func=cmd_sdk)
+    q = ssub.add_parser("licenses", help="accept Android SDK licenses")
+    q.set_defaults(func=cmd_sdk)
+    q = ssub.add_parser("path", help="print the SDK path")
+    q.set_defaults(func=cmd_sdk)
+
+    sp = sub.add_parser("menu", help="interactive Device Manager menu (like Android Studio's AVD Manager)")
+    sp.set_defaults(func=cmd_menu)
+
+    sp = sub.add_parser("quickstart", help="start the default AVD with quick boot")
+    sp.set_defaults(func=cmd_quickstart)
+
+    sp = sub.add_parser("gui", help="launch the graphical Device Manager (GTK4 / libadwaita)")
+    sp.add_argument("--start", action="store_true",
+                    help="start the default AVD automatically when the window opens")
+    sp.set_defaults(func=cmd_gui)
+
+    return p
+
+
+def _extract_global(argv: list[str]) -> tuple[list[str], str | None, str | None]:
+    """Allow --sdk-root / --avd-home before OR after the subcommand."""
+    out: list[str] = []
+    sdk = avd = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--sdk-root" and i + 1 < len(argv):
+            sdk = argv[i + 1]; i += 2; continue
+        if a.startswith("--sdk-root="):
+            sdk = a.split("=", 1)[1]; i += 1; continue
+        if a == "--avd-home" and i + 1 < len(argv):
+            avd = argv[i + 1]; i += 2; continue
+        if a.startswith("--avd-home="):
+            avd = a.split("=", 1)[1]; i += 1; continue
+        out.append(a)
+        i += 1
+    return out, sdk, avd
+
+
+def main(argv=None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    raw, g_sdk, g_avd = _extract_global(raw)
+    parser = build_parser()
+    args = parser.parse_args(raw)
+    if g_sdk is not None:
+        args.sdk_root = g_sdk
+    if g_avd is not None:
+        args.avd_home = g_avd
+    if not getattr(args, "func", None):
+        # no subcommand: open the graphical device manager when a display is available,
+        # otherwise fall back to the terminal menu / setup guidance
+        if has_display() and find_gui_script() is not None:
+            return cmd_gui(args)
+        cfg = load_cfg_file()
+        if not _sdk_valid(str(resolve_sdk(args, cfg))):
+            print(f"RootEmu {VERSION} — Android SDK not set up yet.\n")
+            print("Run:  rootemu setup")
+            print("Or:   rootemu menu")
+            return 0
+        return cmd_menu(args)
+    try:
+        return int(args.func(args) or 0)
+    except KeyboardInterrupt:
+        print("\ninterrupted")
+        return 130
+    except RuntimeError as exc:
+        fail(str(exc))
+        return 1
+
+
+# Migrate config/state/shortcuts from the former FastDroid name (no-op after cleanup).
+migrate_legacy()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Start Root Android Emulator
+GenericName=RootEmu Quick Start
+Comment=Open RootEmu and quick-boot the default rooted Android emulator (adb root)
+Exec=rootemu gui --start
+Icon=rootemu
+Terminal=false
+Categories=Development;
+Keywords=android;emulator;quickboot;root;adb;kvm;
+StartupNotify=true
+StartupWMClass=com.rootemu.Manager

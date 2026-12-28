@@ -1,0 +1,69 @@
+# bash completion for rootemu
+
+_rootemu_avds() {
+    local avd_dir="${ANDROID_AVD_HOME:-$HOME/.android/avd}"
+    COMPREPLY=()
+    local f
+    for f in "$avd_dir"/*.ini; do
+        [ -e "$f" ] || continue
+        local n; n=$(basename "$f" .ini)
+        COMPREPLY+=("$n")
+    done
+}
+
+_rootemu() {
+    local cur prev words cword
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local cmds="setup doctor list ls devices create start stop status root rw shell snapshot wipe delete rm sdk gui menu quickstart"
+
+    if [ "$COMP_CWORD" -eq 1 ]; then
+        COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
+        return 0
+    fi
+
+    local cmd="${COMP_WORDS[1]}"
+    case "$cmd" in
+        start)
+            if [ "$COMP_CWORD" -eq 2 ] && [[ "$cur" != -* ]]; then
+                _rootemu_avds
+            else
+                COMPREPLY=( $(compgen -W "--headless --no-window --gpu --ram --cores --cold --no-snapshot --snapshot --writable-system --audio --boot-anim --port --foreground --no-wait" -- "$cur") )
+            fi
+            ;;
+        stop|status|root|rw|shell)
+            if [ "$COMP_CWORD" -eq 2 ] && [[ "$cur" != -* ]]; then
+                _rootemu_avds
+            fi
+            ;;
+        create)
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--api --image --abi --device --ram --cores --disk --gpu --force" -- "$cur") )
+            fi
+            ;;
+        delete|rm|wipe)
+            if [ "$COMP_CWORD" -eq 2 ]; then _rootemu_avds; fi
+            ;;
+        snapshot)
+            if [ "$COMP_CWORD" -eq 2 ]; then
+                COMPREPLY=( $(compgen -W "list save load delete" -- "$cur") )
+            elif [ "$COMP_CWORD" -eq 3 ]; then
+                _rootemu_avds
+            fi
+            ;;
+        sdk)
+            if [ "$COMP_CWORD" -eq 2 ]; then
+                COMPREPLY=( $(compgen -W "list install update licenses path" -- "$cur") )
+            fi
+            ;;
+        setup)
+            COMPREPLY=( $(compgen -W "--api --image --abi --device --avd --no-avd --install-deps" -- "$cur") )
+            ;;
+        gui)
+            COMPREPLY=( $(compgen -W "--start" -- "$cur") )
+            ;;
+    esac
+    return 0
+}
+complete -F _rootemu rootemu

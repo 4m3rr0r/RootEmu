@@ -1,0 +1,135 @@
+.TH ROOTEMU 1 "2026-12-28" "rootemu 1.4.0" "User Commands"
+.SH NAME
+rootemu \- graphical rootable Android emulator manager
+.SH SYNOPSIS
+.B rootemu
+[\fI\,--sdk-root PATH\/\fR] [\fI\,--avd-home PATH\/\fR]
+.I command
+[\fI\,options\/\fR]
+.SH DESCRIPTION
+.B rootemu
+is a graphical (GTK4 / libadwaita) device manager and command-line tool for
+the official Android Emulator, with a terminal menu as a fallback.
+It installs the Android SDK command-line tools, the emulator and a
+rootable Android system image, creates tuned virtual devices (AVDs),
+and manages quick-boot snapshots, adb root and writable /system remounts.
+.PP
+Run without a command on a graphical desktop to open the
+.B RootEmu Device Manager
+window: Devices, Snapshots, SDK Packages, Diagnostics and Activity pages.
+Desktop launchers call \fBrootemu gui\fR and \fBrootemu gui --start\fR.
+.PP
+It uses hardware virtualisation through KVM and the host GPU through
+Vulkan/OpenGL.  No Android Studio installation is required.
+.SH COMMANDS
+.TP
+.B gui [\fB--start\fR]
+Open the graphical RootEmu Device Manager.  With \fB--start\fR, the
+default AVD is quick-booted automatically when the window opens.
+.TP
+.B setup
+Install or repair the SDK, emulator, system image and default AVD.
+Detects an existing SDK installation automatically.  Also creates desktop
+launchers on the user's Desktop unless
+.B \-\-no-desktop-shortcuts
+is given.
+.TP
+.B doctor
+Check KVM, GPU/Vulkan, Java, RAM, SDK packages and permissions.
+.TP
+.B list
+List AVDs with Android version, image type, device profile, RAM, CPU
+and running state.
+.TP
+.B create \fIname\fR
+Create an AVD.  Options: \fB--api\fR, \fB--image\fR (google_apis,
+default, google_apis_playstore), \fB--device\fR, \fB--ram\fR,
+\fB--cores\fR, \fB--disk\fR, \fB--gpu\fR, \fB--force\fR.
+.TP
+.B start [\fIavd\fR]
+Start an emulator.  Quick boot (snapshot restore) is used by default.
+Options: \fB--cold\fR, \fB--snapshot NAME\fR, \fB--writable-system\fR,
+\fB--headless\fR, \fB--gpu MODE\fR, \fB--ram MB\fR, \fB--cores N\fR,
+\fB--port N\fR, \fB--no-wait\fR, \fB--audio\fR, \fB--boot-anim\fR.
+Waits for boot and enables adb root automatically on userdebug images.
+Rootable (userdebug) AVDs always start with \fB--writable-system\fR.  RootEmu enables
+SELinux permissive, installs a \fBsu\fR client and the \fBrootemu-sud\fR root daemon,
+and runs a quick self-test, so apps (Root Checker, terminal apps, Frida helpers) get
+real uid 0 root in addition to \fBadb root\fR.
+.TP
+.B stop [\fIavd\fR]
+Stop one or all running emulators.  For rootable AVDs the saved quick-boot
+snapshot is preserved (\fB-no-snapshot-save\fR); save snapshots explicitly.
+.TP
+.B status [\fIavd\fR]
+Show running emulators, Android version, build type, root status and log path.
+.TP
+.B root [\fIavd\fR]
+Run \fBadb root\fR and verify a uid 0 shell.
+.TP
+.B rw [\fIavd\fR]
+Remount /system read-write (rootable AVDs are started with
+\fB--writable-system\fR by default).  Rebooting once is handled automatically.
+.TP
+.B shell [\fB--avd\fR \fIavd\fR] [\fIcommand\fR...]
+Open an adb shell or run a shell command.
+.TP
+.B snapshot list|save|load|delete [\fIavd\fR] [\fIname\fR]
+Manage quick-boot snapshots.  Snapshots capture the full VM state and
+restore in a few seconds.
+.TP
+.B wipe \fIavd\fR
+Factory-reset an AVD: delete user data and snapshots, keep the AVD definition.
+.TP
+.B delete \fIavd\fR
+Delete an AVD.
+.TP
+.B sdk list|install|update|licenses|path
+Manage SDK packages via sdkmanager.
+.TP
+.B menu
+Terminal Device Manager menu (fallback for systems without a display).
+.TP
+.B quickstart
+Start the default AVD with quick boot (snapshot restore) and adb root.
+.SH ENVIRONMENT
+.TP
+.B DISPLAY, WAYLAND_DISPLAY
+When set, running \fBrootemu\fR without a command opens the GUI.
+.TP
+.B ANDROID_HOME, ANDROID_SDK_ROOT
+Android SDK location.  Detected from an existing setup or
+\fI~/Android/Sdk\fR.
+.TP
+.B ANDROID_AVD_HOME
+AVD directory (default \fI~/.android/avd\fR).
+.TP
+.B ROOTEMU_SDK_ROOT, ROOTEMU_AVD_HOME
+Overrides for the SDK and AVD directories.
+.SH FILES
+.TP
+.I ~/.config/rootemu/config.json
+Saved SDK/AVD paths and defaults.
+.TP
+.I ~/.config/rootemu/env.sh
+Environment snippet sourced by ~/.bashrc and ~/.zshrc.
+.TP
+.I ~/.local/state/rootemu/
+Emulator logs and per-AVD runtime state.
+.SH EXAMPLES
+.PP
+.nf
+rootemu gui
+rootemu gui --start
+rootemu setup
+rootemu start rootphone --writable-system
+rootemu rw rootphone
+rootemu snapshot save rootphone clean
+rootemu snapshot list rootphone
+rootemu start rootphone --snapshot clean
+rootemu start rootphone --headless --cold
+rootemu shell --avd rootphone id
+.fi
+.SH SEE ALSO
+.BR adb (1),
+.BR emulator (1)
