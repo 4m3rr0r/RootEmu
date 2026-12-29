@@ -19,9 +19,11 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import socket
+import tempfile
 import subprocess
 import sys
 import time
@@ -31,7 +33,7 @@ import zipfile
 from pathlib import Path
 
 APP = "rootemu"
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 DEFAULT_API = "37.2"
 DEFAULT_TAG = "google_apis"
@@ -1632,6 +1634,155 @@ def cmd_rw(args) -> int:
     return 1
 
 
+def network_is_off(sdk: Path, serial: str) -> bool:
+    cp = adb_shell(sdk, serial, "settings get global airplane_mode_on", timeout=10)
+    return (cp.stdout or "").strip() == "1"
+
+
+def cmd_network(args) -> int:
+    """Turn the emulator's network radios on/off using airplane mode."""
+    sdk, _ = require_sdk(args)
+    name, serial = resolve_serial(sdk, args.avd)
+    state = args.state
+    if state == "toggle":
+        state = "on" if network_is_off(sdk, serial) else "off"
+    if state == "status":
+        off = network_is_off(sdk, serial)
+        print(f"{name} ({serial}): network {'off (airplane mode)' if off else 'on'}")
+        return 0
+    mode = "enable" if state == "off" else "disable"
+    cp = adb_shell(sdk, serial, "cmd connectivity airplane-mode " + mode, timeout=20)
+    out = ((cp.stdout or "") + (cp.stderr or "")).strip()
+    time.sleep(1)
+    off = network_is_off(sdk, serial)
+    want_off = state == "off"
+    if off != want_off:
+        # Fallback for older builds: direct settings + broadcast.
+        val = "1" if want_off else "0"
+        st = "true" if want_off else "false"
+        adb_shell(sdk, serial,
+                  f"settings put global airplane_mode_on {val}; "
+                  f"am broadcast -a android.intent.action.AIRPLANE_MODE --ez state {st}",
+                  timeout=20)
+        time.sleep(1)
+        off = network_is_off(sdk, serial)
+    if off == want_off:
+        ok(f"{name}: network {'off (airplane mode)' if want_off else 'on'}")
+        return 0
+    fail(f"{name}: could not switch network {state}" + (f" ({out})" if out else ""))
+    return 1
+
+
+def _install_with_adb(sdk: Path, serial: str, apks: list[Path], launch: bool = False) -> bool:
+    before: set[str] = set()
+    if launch:
+        cp0 = adb_shell(sdk, serial, "pm list packages -3", timeout=20)
+        for ln in (cp0.stdout or "").splitlines():
+            if ln.startswith("package:"):
+                before.add(ln[8:].strip())
+    if len(apks) == 1:
+        cp = adb_cmd(sdk, "install", "-r", str(apks[0]), serial=serial, timeout=600)
+    else:
+        cp = adb_cmd(sdk, "install-multiple", "-r", *[str(a) for a in apks],
+                     serial=serial, timeout=600)
+    out = ((cp.stdout or "") + (cp.stderr or "")).strip()
+    if cp.returncode != 0 or "Success" not in out:
+        fail(f"install failed for {apks[0].name}" + (f" ({len(apks)} splits)" if len(apks) > 1 else ""))
+        if out:
+            print("  " + out.replace("\n", "\n  "))
+        return False
+    ok(f"installed {apks[0].name}" + (f" (+{len(apks) - 1} split APKs)" if len(apks) > 1 else ""))
+    if launch:
+        time.sleep(1)
+        cp1 = adb_shell(sdk, serial, "pm list packages -3", timeout=20)
+        after = {ln[8:].strip() for ln in (cp1.stdout or "").splitlines() if ln.startswith("package:")}
+        new = sorted(after - before)
+        if not new:
+            info("--launch: could not determine a newly installed package (app may be an update)")
+        else:
+            pkg = new[0]
+            adb_shell(sdk, serial, "monkey", "-p", pkg,
+                      "-c", "android.intent.category.LAUNCHER", "1", timeout=30)
+            ok(f"launched {pkg}")
+    return True
+
+
+def cmd_install(args) -> int:
+    """Install APK, XAPK, APKS, APKM or a folder/zip of split APKs."""
+    sdk, _ = require_sdk(args)
+    name, serial = resolve_serial(sdk, args.avd)
+    ok_any = True
+    for raw in args.files:
+        src = Path(raw).expanduser()
+        if not src.exists():
+            fail(f"not found: {src}")
+            ok_any = False
+            continue
+        info(f"installing {src.name} on {name} ({serial}) ...")
+        if src.is_dir():
+            apks = sorted(src.glob("*.apk"))
+            if not apks:
+                fail(f"no .apk files in {src}")
+                ok_any = False
+                continue
+            ok_any = _install_with_adb(sdk, serial, apks, launch=args.launch) and ok_any
+            continue
+        if src.suffix.lower() == ".apk":
+            ok_any = _install_with_adb(sdk, serial, [src], launch=args.launch) and ok_any
+            continue
+        if src.suffix.lower() in (".xapk", ".apks", ".apkm", ".zip"):
+            with tempfile.TemporaryDirectory(prefix="rootemu-apk-") as td:
+                td_path = Path(td)
+                try:
+                    with zipfile.ZipFile(src) as zf:
+                        names = [n for n in zf.namelist()
+                                 if n.lower().endswith(".apk") and not n.endswith("/")]
+                        if not names:
+                            fail(f"{src.name}: no .apk files inside the archive")
+                            ok_any = False
+                            continue
+                        if any(n.lower().endswith(".obb") for n in zf.namelist()):
+                            warn(f"{src.name}: OBB expansion files are not copied automatically")
+                        extracted = []
+                        for i, member in enumerate(names):
+                            # strip directories and use safe names
+                            base = re.sub(r"[^A-Za-z0-9._-]", "_", Path(member).name)
+                            dest = td_path / f"{i:02d}_{base}"
+                            dest.write_bytes(zf.read(member))
+                            extracted.append(dest)
+                except zipfile.BadZipFile:
+                    fail(f"{src.name}: invalid archive")
+                    ok_any = False
+                    continue
+                ok_any = _install_with_adb(sdk, serial, extracted, launch=args.launch) and ok_any
+            continue
+        fail(f"{src.name}: unsupported file type (use .apk, .xapk, .apks, .apkm, .zip or a folder)")
+        ok_any = False
+    return 0 if ok_any else 1
+
+
+def cmd_share(args) -> int:
+    """Copy a host folder into the emulator's /sdcard/Computer/<name>."""
+    sdk, _ = require_sdk(args)
+    name, serial = resolve_serial(sdk, args.avd)
+    host = Path(args.source).expanduser().resolve()
+    if not host.is_dir():
+        die(f"not a folder: {host}")
+    folder = args.name or host.name or "Shared"
+    folder = re.sub(r"[^A-Za-z0-9._ -]", "_", folder).strip() or "Shared"
+    dest = f"/sdcard/Computer/{folder}"
+    adb_shell(sdk, serial, f"mkdir -p {shlex.quote(dest)}", timeout=30)
+    # Push the contents (host/.) into the destination folder.
+    cp = adb_cmd(sdk, "push", str(host) + "/.", dest, serial=serial, timeout=900)
+    out = ((cp.stdout or "") + (cp.stderr or "")).strip()
+    if cp.returncode != 0:
+        fail(f"could not share folder: {out}")
+        return 1
+    ok(f"{name}: shared {host} -> {dest}")
+    print(f"  In Android Files / terminal: {dest}")
+    return 0
+
+
 def cmd_shell(args) -> int:
     sdk, _ = require_sdk(args)
     name, serial = resolve_serial(sdk, args.avd)
@@ -2316,6 +2467,23 @@ def build_parser() -> argparse.ArgumentParser:
     q.set_defaults(func=cmd_sdk)
     q = ssub.add_parser("path", help="print the SDK path")
     q.set_defaults(func=cmd_sdk)
+
+    sp = sub.add_parser("install", aliases=["apk"], help="install APK/XAPK/APKS/APKM/ZIP or a folder of split APKs on a running emulator")
+    sp.add_argument("--avd", help="AVD name (default: the only running emulator)")
+    sp.add_argument("--launch", action="store_true", help="try to open the newly installed app after installing")
+    sp.add_argument("files", nargs="+", metavar="FILE", help="APK or archive/folder to install")
+    sp.set_defaults(func=cmd_install)
+
+    sp = sub.add_parser("share", help="share a host folder into /sdcard/Computer on the emulator")
+    sp.add_argument("--avd", help="AVD name (default: the only running emulator)")
+    sp.add_argument("--name", help="folder name inside /sdcard/Computer (default: source folder name)")
+    sp.add_argument("source", help="host folder to copy")
+    sp.set_defaults(func=cmd_share)
+
+    sp = sub.add_parser("network", help="turn the emulator network on/off (airplane mode)")
+    sp.add_argument("--avd", help="AVD name (default: the only running emulator)")
+    sp.add_argument("state", nargs="?", default="status", choices=["on", "off", "status", "toggle"])
+    sp.set_defaults(func=cmd_network)
 
     sp = sub.add_parser("menu", help="interactive Device Manager menu (like Android Studio's AVD Manager)")
     sp.set_defaults(func=cmd_menu)

@@ -33,7 +33,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 APP_ID = "com.rootemu.Manager"
-FALLBACK_VERSION = "1.4.0"
+FALLBACK_VERSION = "1.5.0"
 
 
 # --------------------------------------------------------------------------- #
@@ -444,6 +444,11 @@ class RootEmuWindow(Adw.ApplicationWindow):
         self.toasts.set_child(toolbar)
         self.set_content(self.toasts)
 
+        # Drag an APK / app archive or a folder onto the window to install/share it.
+        drop = Gtk.DropTarget.new(Gio.File, Gdk.DragAction.COPY)
+        drop.connect("drop", self._on_file_drop)
+        self.add_controller(drop)
+
         self._select_nav("devices")
 
     def _page_scroller(self) -> tuple[Gtk.ScrolledWindow, Gtk.Box]:
@@ -474,6 +479,17 @@ class RootEmuWindow(Adw.ApplicationWindow):
                          self.open_new_device_dialog)
         head.append(new_btn)
         box.append(head)
+
+        tools = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        tools.set_halign(Gtk.Align.START)
+        tools.append(button("Install APK", "list-add-symbolic", None, self.open_install_dialog,
+                            tooltip="Install an APK / XAPK / APKS / APKM / ZIP on the running "
+                                    "emulator — or drag the file onto the window"))
+        tools.append(button("Share Folder", "folder-symbolic", None, self.open_share_dialog,
+                            tooltip="Copy a host folder to /sdcard/Computer on the running "
+                                    "emulator — or drag the folder onto the window"))
+        tools.append(label("Tip: drag an APK or folder onto the window", "meta"))
+        box.append(tools)
 
         self.devices_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         self.devices_box.set_hexpand(True)
@@ -525,15 +541,23 @@ class RootEmuWindow(Adw.ApplicationWindow):
             actions.append(button_row(
                 button("Stop", "media-playback-stop-symbolic", None,
                        lambda n=name: self.run_cli(["stop", n], label=f"Stop {n}"),
-                       tooltip="Clean shutdown (saves the quick-boot snapshot)"),
+                       tooltip="Stop the emulator (the saved quick-boot snapshot is preserved)"),
                 button("adb root", "emblem-system-symbolic", None,
                        lambda n=name: self.run_cli(["root", n], label=f"adb root {n}"),
-                       tooltip="Restart adbd as root on userdebug images"),
+                       tooltip="Restart adbd as root and ensure app root (su / Root Checker)"),
                 button("Remount /system rw", "drive-harddisk-symbolic", None,
                        lambda n=name: self.run_cli(["rw", n], label=f"Remount /system rw {n}"),
                        tooltip="Make /system writable (needed for system CA certs, hosts, system apps)"),
             ))
+            net_off = bool((self.data.get("net_off") or {}).get(name, False))
+            net_label = "Network: Off" if net_off else "Network: On"
+            net_next = "on" if net_off else "off"
             actions.append(button_row(
+                button(net_label, "network-wireless-symbolic", None,
+                       lambda n=name, st=net_next: self.run_cli(
+                           ["network", "--avd", n, st],
+                           label=f"Turn network {st} on {n}"),
+                       tooltip="Toggle the emulator network (airplane mode)"),
                 button("Wipe data", "user-trash-symbolic", "flat",
                        lambda n=name: self._confirm_wipe(n),
                        tooltip="Factory reset (stop the device first)"),
@@ -581,6 +605,112 @@ class RootEmuWindow(Adw.ApplicationWindow):
 
     def _on_writable_toggle(self, switch: Gtk.Switch, state: bool, name: str) -> bool:
         self.writable_state[name] = bool(state)
+        return False
+
+    # ---------------------------------------------------- apps / files / network --
+    def _choose_running_avd(self, action_text: str, callback) -> None:
+        running = list((self.data.get("running") or {}).keys())
+        if not running:
+            self.toast("Start a device first")
+            return
+        if len(running) == 1:
+            callback(running[0])
+            return
+        dlg = Adw.AlertDialog(heading="Choose device",
+                              body=f"Select the running emulator to {action_text}.")
+        dd = Gtk.DropDown.new_from_strings(running)
+        dlg.set_extra_child(dd)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("ok", "Continue")
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_default_response("ok")
+        dlg.set_close_response("cancel")
+
+        def on_resp(_d, resp):
+            if resp == "ok":
+                idx = dd.get_selected()
+                avd = running[idx] if 0 <= idx < len(running) else running[0]
+                callback(avd)
+
+        dlg.connect("response", on_resp)
+        dlg.present(self)
+
+    def open_install_dialog(self) -> None:
+        self._choose_running_avd("install an app on", self._pick_install_file)
+
+    def open_share_dialog(self) -> None:
+        self._choose_running_avd("share a folder to", self._pick_share_folder)
+
+    def _pick_install_file(self, avd: str) -> None:
+        fd = Gtk.FileDialog()
+        fd.set_title("Select an APK or app archive to install")
+        flt = Gtk.FileFilter()
+        flt.set_name("Android apps (*.apk, *.xapk, *.apks, *.apkm, *.zip)")
+        for pat in ("*.apk", "*.APK", "*.xapk", "*.XAPK", "*.apks", "*.APKS",
+                    "*.apkm", "*.APKM", "*.zip", "*.ZIP"):
+            flt.add_pattern(pat)
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(flt)
+        fd.set_filters(store)
+        fd.set_default_filter(flt)
+
+        def done(dialog, result):
+            try:
+                gfile = dialog.open_finish(result)
+            except GLib.Error:
+                return
+            except Exception:
+                return
+            path = gfile.get_path() if gfile is not None else None
+            if not path:
+                return
+            self.run_cli(["install", "--avd", avd, path],
+                         label=f"Install {os.path.basename(path)}")
+
+        fd.open(self, None, done)
+
+    def _pick_share_folder(self, avd: str) -> None:
+        fd = Gtk.FileDialog()
+        fd.set_title("Select a host folder to share into /sdcard/Computer")
+
+        def done(dialog, result):
+            try:
+                gfile = dialog.select_folder_finish(result)
+            except GLib.Error:
+                return
+            except Exception:
+                return
+            path = gfile.get_path() if gfile is not None else None
+            if not path:
+                return
+            base = os.path.basename(path.rstrip("/")) or "Folder"
+            self.run_cli(["share", "--avd", avd, path],
+                         label=f"Share folder {base}")
+
+        fd.select_folder(self, None, done)
+
+    def _on_file_drop(self, _target, value, _x, _y) -> bool:
+        try:
+            path = value.get_path()
+        except Exception:
+            path = None
+        if not path:
+            self.toast("Drop an APK file or a folder")
+            return False
+        p = Path(path)
+        if p.is_dir():
+            self._choose_running_avd(
+                "share a folder to",
+                lambda avd: self.run_cli(["share", "--avd", avd, str(p)],
+                                         label=f"Share folder {p.name}"))
+            return True
+        if p.suffix.lower() in (".apk", ".xapk", ".apks", ".apkm", ".zip"):
+            self._choose_running_avd(
+                "install an app on",
+                lambda avd: self.run_cli(["install", "--avd", avd, str(p)],
+                                         label=f"Install {p.name}"))
+            return True
+        self.toast("Drop an APK/XAPK/APKS/APKM/ZIP file or a folder")
         return False
 
     def _build_devices(self) -> None:
@@ -1024,14 +1154,20 @@ class RootEmuWindow(Adw.ApplicationWindow):
                     raw = cli.avd_snapshots_on_disk(avd_home, nm)
                     snaps[nm] = [{"id": x["id"], "size": f"{x['size_mb']}M",
                                   "date": "", "on_disk": True} for x in raw]
+            net_off: dict[str, bool] = {}
+            for nm, serial in running.items():
+                try:
+                    net_off[nm] = bool(cli.network_is_off(sdk, serial))
+                except Exception:
+                    net_off[nm] = False
             data = {
                 "cfg": cfg, "sdk": str(sdk), "avd_home": str(avd_home),
                 "sdk_ok": sdk_ok, "avds": avds, "running": running,
-                "snaps": snaps, "error": None,
+                "snaps": snaps, "net_off": net_off, "error": None,
             }
         except Exception as exc:
             data = {"cfg": {}, "sdk_ok": False, "avds": [], "running": {},
-                    "snaps": {}, "error": str(exc), "sdk": "", "avd_home": ""}
+                    "snaps": {}, "net_off": {}, "error": str(exc), "sdk": "", "avd_home": ""}
         GLib.idle_add(self._apply_refresh, data)
 
     def _apply_refresh(self, data: dict):

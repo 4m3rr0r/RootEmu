@@ -1,4 +1,4 @@
-.TH ROOTEMU 1 "2026-12-28" "rootemu 1.4.0" "User Commands"
+.TH ROOTEMU 1 "2026-12-28" "rootemu 1.5.0" "User Commands"
 .SH NAME
 rootemu \- graphical rootable Android emulator manager
 .SH SYNOPSIS
@@ -73,6 +73,18 @@ Remount /system read-write (rootable AVDs are started with
 .TP
 .B shell [\fB--avd\fR \fIavd\fR] [\fIcommand\fR...]
 Open an adb shell or run a shell command.
+.TP
+.B install [\fB--avd\fR \fIavd\fR] [\fB--launch\fR] \fIfile\fR...
+Install APK files, XAPK/APKS/APKM/ZIP archives or folders of split APKs
+on a running emulator using adb.  With \fB--launch\fR, try to open a newly
+installed package.
+.TP
+.B share [\fB--avd\fR \fIavd\fR] [\fB--name\fR \fIname\fR] \fIhost-dir\fR
+Copy a folder from the computer into the emulator at
+\fI/sdcard/Computer/name\fR (Android Files / terminal).
+.TP
+.B network [\fB--avd\fR \fIavd\fR] [on|off|toggle|status]
+Control the emulator network using airplane mode.
 .TP
 .B snapshot list|save|load|delete [\fIavd\fR] [\fIname\fR]
 Manage quick-boot snapshots.  Snapshots capture the full VM state and

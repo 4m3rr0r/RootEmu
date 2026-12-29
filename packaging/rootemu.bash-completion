@@ -16,7 +16,7 @@ _rootemu() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local cmds="setup doctor list ls devices create start stop status root rw shell snapshot wipe delete rm sdk gui menu quickstart"
+    local cmds="setup doctor list ls devices create start stop status root rw shell install share network snapshot wipe delete rm sdk gui menu quickstart"
 
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
@@ -62,6 +62,13 @@ _rootemu() {
             ;;
         gui)
             COMPREPLY=( $(compgen -W "--start" -- "$cur") )
+            ;;
+        install|share|network)
+            if [[ "$cur" == -* ]]; then
+                COMPREPLY=( $(compgen -W "--avd --launch --name --help" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -f -- "$cur") )
+            fi
             ;;
     esac
     return 0

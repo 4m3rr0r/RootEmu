@@ -24,6 +24,8 @@ RootEmu packages the official Google Android Emulator stack (Android SDK command
 | **Writable `/system`** | Rootable AVDs always start with `--writable-system` (the overlay stores the `su`/`rootemu-sud` helpers and lets you remount `/system`). Run `rootemu rw <avd>` to remount read-write, then install a Burp/mitmproxy CA into `/system/etc/security/cacerts`, edit `/etc/hosts`, or drop files into `/system`. |
 | **Quick-boot snapshots** | Save/load/list/delete named snapshots like Android Studio's Snapshots panel. Warm start restores the full VM state in ~8 s (measured, 1.1 GB snapshot on disk). Default boot is quick boot; `--cold` forces a clean boot. |
 | **AVD manager** | Create AVDs with any Pixel/tablet profile (`pixel_10`, `pixel_10_pro`, `medium_phone`, …), choose API level, image type (`google_apis`, `default`, `google_apis_playstore`), RAM, CPU cores, data-partition size and GPU mode. List shows Android version, image, device, RAM, CPU, resolution, rootable flag, disk usage and running state. |
+| **App install & file sharing** | Install `.apk`, `.xapk`, `.apks`, `.apkm`, `.zip` archives or split-APK folders with `rootemu install [--launch]`; in the GUI use **Install APK** or simply **drag an APK onto the window**. `rootemu share HOST_DIR` copies a host folder into `/sdcard/Computer/<name>`; in the GUI use **Share Folder** or drag a folder onto the window. |
+| **Network toggle** | Turn the emulator network on/off (airplane mode) from the GUI device card (**Network: On/Off**) or `rootemu network on|off|toggle|status`. |
 | **SDK manager** | `rootemu sdk list/install/update/licenses` wrapping `sdkmanager`, plus aliases like `image-37.2`. |
 | **Multi-emulator** | Automatically picks the next free port (`5554`, `5556`, …) and targets the right ADB serial. |
 | **Headless / CI mode** | `--headless` (software GPU by default) with `--no-wait`, or `--foreground`. |
@@ -81,7 +83,7 @@ cd RootEmu
 ### Option B — install the prebuilt `.deb`
 
 ```bash
-sudo apt-get install -y ./dist/rootemu_1.4.0_all.deb
+sudo apt-get install -y ./dist/rootemu_1.5.0_all.deb
 rootemu setup        # as your normal user, NOT sudo
 ```
 
@@ -98,7 +100,7 @@ Or click **RootEmu Device Manager** in your applications menu / on your Desktop 
 
 `rootemu setup` is safe to re-run: it detects the SDK (via `--sdk-root`, `ROOTEMU_SDK_ROOT`, `ANDROID_HOME`, an existing `~/.config/android-env.sh`, or `~/Android/Sdk`), skips installed packages and existing AVDs, and only downloads what is missing.
 
-> **Renamed from FastDroid:** RootEmu 1.4.0 is the new name. The `.deb` replaces the old `fastdroid` package, and the first launch migrates `~/.config/fastdroid` and `~/.local/state/fastdroid` automatically and removes the old desktop shortcut.
+> **Renamed from FastDroid:** RootEmu 1.5.0 is the new name. The `.deb` replaces the old `fastdroid` package, and the first launch migrates `~/.config/fastdroid` and `~/.local/state/fastdroid` automatically and removes the old desktop shortcut.
 
 ---
 
@@ -108,7 +110,7 @@ The GUI drives the same RootEmu engine and config as the CLI, so devices created
 
 | Page | What you can do |
 |---|---|
-| **Devices** | Device cards show Android version, rootable status, image, device profile, RAM/cores/resolution, disk usage and running serial. Stopped: **Start** (quick boot), **Cold boot**, **Headless**, **Writable `/system`** switch (on by default; required for app root `su` / Root Checker and `/system` remounts), **Wipe data**, **Delete**. Running: **Stop**, **adb root**, **Remount `/system` rw**, **Wipe data**. **New Device** dialog: name, API level, image (`google_apis` / `default` / Play Store), device profile (Pixel 10, Pixel 9, Pixel 5, tablet, foldable, …), RAM, CPU cores, data partition size and GPU mode. |
+| **Devices** | Device cards show Android version, rootable status, image, device profile, RAM/cores/resolution, disk usage and running serial. Stopped: **Start** (quick boot), **Cold boot**, **Headless**, **Writable `/system`** switch (on by default; required for app root `su` / Root Checker and `/system` remounts), **Wipe data**, **Delete**. Running: **Stop**, **adb root**, **Remount `/system` rw**, **Network: On/Off**, **Wipe data**. **Install APK** and **Share Folder** buttons sit above the cards; dragging an APK/app archive or a folder onto the window does the same. **New Device** dialog: name, API level, image (`google_apis` / `default` / Play Store), device profile (Pixel 10, Pixel 9, Pixel 5, tablet, foldable, …), RAM, CPU cores, data partition size and GPU mode. |
 | **Snapshots** | Pick an AVD, **Save Snapshot** while it is running, **Load** a snapshot into a running device, **Boot with this snapshot** when stopped, or **Delete** snapshots (with confirmation). Default quick-boot snapshots and on-disk snapshots are listed with size and date. |
 | **SDK Packages** | Installed package list, **Refresh**, **Update platform-tools + emulator**, **Accept licenses**, **Show available Android 37 images**, **Run Setup / Repair**, and an install box accepting aliases like `image-37.2`. |
 | **Diagnostics** | Shows SDK root, AVD home, default AVD and config file, plus a full `rootemu doctor` report (KVM, Vulkan GPU, Java, RAM, SDK tools, emulator acceleration, image) with **Copy Report** and **Run Setup / Repair**. |
@@ -167,6 +169,9 @@ rootemu status [AVD]
 rootemu root [AVD]
 rootemu rw [AVD]
 rootemu shell [--avd AVD] [COMMAND...]
+rootemu install [--avd AVD] [--launch] FILE...   # APK/XAPK/APKS/APKM/ZIP/folder
+rootemu share [--avd AVD] [--name NAME] HOST_DIR # -> /sdcard/Computer/NAME
+rootemu network [--avd AVD] [on|off|toggle|status]
 rootemu snapshot list [AVD]
 rootemu snapshot save AVD NAME
 rootemu snapshot load AVD NAME
@@ -295,6 +300,7 @@ rootemu shell --avd fuzz1 getprop ro.build.version.release
 RootEmu/
 ├── rootemu                      # main CLI engine (single-file Python 3, stdlib only)
 ├── rootemu-gui                  # graphical Device Manager (GTK4 / libadwaita)
+├── rootfs/                      # freestanding su client + rootemu-sud daemon (+ C sources/build.sh)
 ├── install.sh                   # one-command installer (deps + deb + setup)
 ├── uninstall.sh                 # uninstaller (--purge removes SDK/AVDs too)
 ├── scripts/build_deb.sh         # builds dist/rootemu_<version>_all.deb
@@ -349,7 +355,7 @@ Or manually: `sudo apt remove rootemu` (leaves `~/.config/rootemu`, SDK and AVDs
 python3 -m py_compile rootemu rootemu-gui
 ./rootemu --help
 ./scripts/build_deb.sh
-dpkg-deb -I dist/rootemu_1.4.0_all.deb
+dpkg-deb -I dist/rootemu_1.5.0_all.deb
 desktop-file-validate packaging/rootemu.desktop packaging/rootemu-quick.desktop
 ```
 
