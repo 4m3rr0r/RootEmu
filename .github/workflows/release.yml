@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends dpkg-dev desktop-file-utils python3
+
+      - name: Build Debian package
+        run: |
+          chmod +x scripts/build_deb.sh
+          ./scripts/build_deb.sh
+          cd dist
+          for f in rootemu_*_all.deb; do
+            sha256sum "$f" > "$f.sha256"
+          done
+          ls -lh
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/rootemu_*_all.deb \
+            dist/rootemu_*_all.deb.sha256 \
+            --title "RootEmu ${GITHUB_REF_NAME}" \
+            --generate-notes

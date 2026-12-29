@@ -80,10 +80,16 @@ cd RootEmu
 ./install.sh --no-setup      # install the tool only; run setup later
 ```
 
+### Releases
+
+Prebuilt packages are published on the **[Releases page](https://github.com/4m3rr0r/RootEmu/releases)**. Download the latest `rootemu_<version>_all.deb` and its `.sha256` checksum, then install with `sudo apt-get install -y ./rootemu_<version>_all.deb`.
+
+Pushing a version tag such as `v1.5.0` triggers the `.github/workflows/release.yml` workflow, which builds the `.deb`, generates its SHA-256 checksum and creates a GitHub Release automatically.
+
 ### Option B — install the prebuilt `.deb`
 
 ```bash
-sudo apt-get install -y ./dist/rootemu_1.5.0_all.deb
+sudo apt-get install -y ./dist/rootemu_1.5.0_all.deb   # or the .deb from Releases
 rootemu setup        # as your normal user, NOT sudo
 ```
 
