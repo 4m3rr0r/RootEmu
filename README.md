@@ -1,5 +1,12 @@
 # <img src="packaging/rootemu.png" width="96" align="right" alt="RootEmu icon" /> RootEmu
 
+[![Latest release](https://img.shields.io/github/v/release/4m3rr0r/RootEmu?style=flat-square&label=release)](https://github.com/4m3rr0r/RootEmu/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![Platform: Linux x86_64](https://img.shields.io/badge/platform-Linux%20x86__64-1793d1?style=flat-square)](#requirements)
+[![Android 17 / API 37.2](https://img.shields.io/badge/Android-17%20%7C%20API%2037.2-3ddc84?style=flat-square)](#features)
+[![GUI: GTK4 + libadwaita](https://img.shields.io/badge/GUI-GTK4%20%2B%20libadwaita-3584e4?style=flat-square)](#using-the-gui)
+[![Root: app su + adb root](https://img.shields.io/badge/root-app%20su%20%2B%20adb%20root-2ec27e?style=flat-square)](#root-shell)
+
 **A lightweight, rootable Android emulator manager with a native graphical Device Manager (GTK4 / libadwaita) for bug-bounty hunters and Android app developers — Android Studio's Device Manager speed without the IDE.**
 
 RootEmu packages the official Google Android Emulator stack (Android SDK command-line tools, `platform-tools`, `emulator`, Android 17 system image) behind a small `.deb` package and a one-command installer, with a **graphical desktop app** for everything: create and start rooted Android 17 virtual devices, remount `/system`, manage quick-boot snapshots, install SDK packages and run diagnostics. No terminal needed, no manual SDK downloading, no license clicking, and no Android Studio.
