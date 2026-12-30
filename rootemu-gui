@@ -33,7 +33,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
 APP_ID = "com.rootemu.Manager"
-FALLBACK_VERSION = "1.5.0"
+FALLBACK_VERSION = "1.6.0"
 
 
 # --------------------------------------------------------------------------- #
@@ -351,6 +351,8 @@ class RootEmuWindow(Adw.ApplicationWindow):
         self.data: dict = {"cfg": {}, "sdk_ok": False, "avds": [], "running": {}, "snaps": {}}
         self.writable_state: dict[str, bool] = {}
         self.snap_avds: list[str] = []
+        self.ssl_avds: list[str] = []
+        self._ssl_updating = False
         self.sdk_loaded = False
         self.doctor_loaded = False
         self._navigating = False
@@ -414,6 +416,7 @@ class RootEmuWindow(Adw.ApplicationWindow):
             ("devices", "Devices", "AVDs & emulators", "phone-symbolic"),
             ("snapshots", "Snapshots", "Quick-boot states", "view-list-symbolic"),
             ("sdk", "SDK Packages", "Images & tools", "package-x-generic-symbolic"),
+            ("ssl", "SSL / Pinning", "CA certs, proxy, Frida", "channel-secure-symbolic"),
             ("diagnostics", "Diagnostics", "KVM, GPU & doctor", "preferences-system-symbolic"),
             ("activity", "Activity", "Command output", "utilities-terminal-symbolic"),
         ):
@@ -432,6 +435,7 @@ class RootEmuWindow(Adw.ApplicationWindow):
         self.stack.add_named(self._build_devices_page(), "devices")
         self.stack.add_named(self._build_snapshots_page(), "snapshots")
         self.stack.add_named(self._build_sdk_page(), "sdk")
+        self.stack.add_named(self._build_ssl_page(), "ssl")
         self.stack.add_named(self._build_diagnostics_page(), "diagnostics")
         self.stack.add_named(self._build_activity_page(), "activity")
 
@@ -961,6 +965,292 @@ class RootEmuWindow(Adw.ApplicationWindow):
 
         self.capture_async(["sdk", "list"], apply)
 
+    # ---------------------------------------------------------- SSL / Pinning --
+    def _build_ssl_page(self) -> Gtk.Widget:
+        page, box = self._page_scroller()
+        box.append(label("SSL / Pinning", "page-title"))
+        box.append(label(
+            "Install Burp Suite, mitmproxy or other CA certificates as system CAs, "
+            "set the global HTTP proxy, and run a Frida SSL pinning bypass for pinned apps.",
+            "page-subtitle", wrap=True))
+
+        ctrl_card, ctrl = make_card(10)
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row.append(label("Running device"))
+        self.ssl_dropdown = Gtk.DropDown.new_from_strings([])
+        self.ssl_dropdown.set_hexpand(True)
+        self.ssl_dropdown.connect("notify::selected", self._on_ssl_avd_changed)
+        row.append(self.ssl_dropdown)
+        row.append(icon_button("view-refresh-symbolic", "Refresh SSL status", self.refresh_ssl_async))
+        ctrl.append(row)
+        self.ssl_hint = label("Start a device to manage SSL interception.", "meta", wrap=True)
+        ctrl.append(self.ssl_hint)
+        box.append(ctrl_card)
+
+        ca_card, ca = make_card(10)
+        ca.append(label("System CA certificates", "section-title"))
+        ca.append(label(
+            "Imports PEM/CRT/CER/DER CA certificates into Android's system trust store. "
+            "Certificates are stored in the AVD's userdata and re-injected into the Android 14–17 "
+            "Conscrypt APEX store after every boot and quick boot, so you do not have to repeat the setup.",
+            "meta", wrap=True))
+        ca.append(button_row(
+            button("Install CA Certificate", "list-add-symbolic", "suggested-action",
+                   self.open_ca_install_dialog,
+                   tooltip="Choose a CA certificate file (.pem, .crt, .cer, .der)"),
+            button("Fetch from URL", "document-save-symbolic", None, self.prompt_ca_fetch,
+                   tooltip="Download and install a CA from a URL — Burp serves its CA at "
+                           "http://127.0.0.1:8080/cert"),
+            button("Apply now", "view-refresh-symbolic", None, self.ssl_cert_apply,
+                   tooltip="Re-inject saved CA certificates into all app namespaces"),
+            button("Remove CA…", "user-trash-symbolic", "flat destructive-action",
+                   self.prompt_ca_remove,
+                   tooltip="Remove a custom CA by hash/filename, or all"),
+        ))
+        self.cert_sw, self.cert_tv = make_text_view(150)
+        ca.append(self.cert_sw)
+        box.append(ca_card)
+
+        proxy_card, proxy = make_card(10)
+        proxy.append(label("HTTP proxy", "section-title"))
+        proxy.append(label(
+            "Sets Android's global HTTP proxy to your Burp/mitmproxy listener. "
+            "Inside the emulator the host computer is 10.0.2.2 — entering just a port "
+            "(e.g. 8080) maps to 10.0.2.2:8080. Configure the same listener as an invisible "
+            "proxy in Burp if needed.",
+            "meta", wrap=True))
+        prow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.proxy_entry = Gtk.Entry()
+        self.proxy_entry.set_placeholder_text("8080 or 10.0.2.2:8080")
+        self.proxy_entry.set_hexpand(True)
+        self.proxy_entry.connect("activate", lambda *_: self.ssl_set_proxy())
+        prow.append(self.proxy_entry)
+        prow.append(button("Set Proxy", "network-wireless-symbolic", None, self.ssl_set_proxy))
+        prow.append(button("Disable Proxy", None, None, self.ssl_disable_proxy))
+        proxy.append(prow)
+        self.proxy_status_label = label("Proxy: —", "meta", wrap=True, selectable=True)
+        proxy.append(self.proxy_status_label)
+        box.append(proxy_card)
+
+        fcard, fbox = make_card(10)
+        fbox.append(label("SSL pinning bypass (Frida)", "section-title"))
+        fbox.append(label(
+            "For apps that pin certificates. Installs frida-server matching the host frida "
+            "version, then spawns or attaches the target app with RootEmu's bundled universal "
+            "unpinning script (TrustManager, OkHttp CertificatePinner, HostnameVerifier, "
+            "WebView, native BoringSSL hooks) in the background.",
+            "meta", wrap=True))
+        fbox.append(button_row(
+            button("Install / Start Frida Server", "system-software-install-symbolic", None,
+                   self.ssl_frida_install,
+                   tooltip="Download frida-server for the emulator ABI and start it as root"),
+            button("Stop Frida", "media-playback-stop-symbolic", "flat",
+                   self.ssl_frida_stop,
+                   tooltip="Stop background Frida unpinning sessions and frida-server"),
+        ))
+        self.frida_status_label = label("Frida: —", "meta", wrap=True, selectable=True)
+        fbox.append(self.frida_status_label)
+        urow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.frida_pkg_entry = Gtk.Entry()
+        self.frida_pkg_entry.set_placeholder_text("Target package, e.g. com.example.app")
+        self.frida_pkg_entry.set_hexpand(True)
+        self.frida_pkg_entry.connect("activate", lambda *_: self.ssl_frida_unpin())
+        urow.append(self.frida_pkg_entry)
+        self.frida_attach_check = Gtk.CheckButton(label="Attach to running app")
+        urow.append(self.frida_attach_check)
+        urow.append(button("Spawn & Unpin", "channel-secure-symbolic", "suggested-action",
+                           self.ssl_frida_unpin,
+                           tooltip="Launch Frida with the SSL unpinning script in the background"))
+        fbox.append(urow)
+        fbox.append(label(
+            "Note: Android 17 enforces Certificate Transparency (CT) for apps targeting API 37, "
+            "so a custom CA alone can still be rejected by those apps. Frida unpinning hooks the "
+            "TLS trust layer instead of relying only on CT-validated certificates. Hardened apps "
+            "with custom native TLS or anti-Frida checks may need app-specific scripts. Use only "
+            "on apps you are authorized to test.",
+            "meta", wrap=True))
+        box.append(fcard)
+        return page
+
+    def _selected_ssl_avd(self) -> str | None:
+        if not self.ssl_avds:
+            return None
+        idx = self.ssl_dropdown.get_selected()
+        if idx == Gtk.INVALID_LIST_POSITION or idx < 0 or idx >= len(self.ssl_avds):
+            return None
+        return self.ssl_avds[idx]
+
+    def _on_ssl_avd_changed(self, *_args) -> None:
+        if not self._ssl_updating:
+            self.refresh_ssl_async()
+
+    def _rebuild_ssl_dropdown(self) -> None:
+        avds = list((self.data.get("running") or {}).keys())
+        prev = self._selected_ssl_avd()
+        if avds == self.ssl_avds:
+            return
+        self._ssl_updating = True
+        self.ssl_avds = avds
+        self.ssl_dropdown.set_model(Gtk.StringList.new(avds))
+        if avds:
+            idx = avds.index(prev) if prev in avds else 0
+            self.ssl_dropdown.set_selected(idx)
+        self._ssl_updating = False
+
+    def _ssl_avd_or_toast(self) -> str | None:
+        avd = self._selected_ssl_avd()
+        if not avd:
+            self.toast("Start a device first")
+            return None
+        return avd
+
+    def refresh_ssl_async(self) -> None:
+        self._rebuild_ssl_dropdown()
+        avd = self._selected_ssl_avd()
+        if not avd:
+            self.ssl_hint.set_label("Start a device first to manage CA certificates, proxy and Frida.")
+            self.cert_tv.get_buffer().set_text("No running device.\n")
+            self.proxy_status_label.set_label("Proxy: —")
+            self.frida_status_label.set_label("Frida: —")
+            return
+        serial = (self.data.get("running") or {}).get(avd, "")
+        self.ssl_hint.set_label(
+            f"Managing {avd} ({serial}). Custom CA certificates persist across reboots and "
+            "quick boot and are re-applied automatically on start.")
+
+        def set_certs(text: str) -> None:
+            if not text.strip():
+                text = "No custom CA certificates installed."
+            self.cert_tv.get_buffer().set_text(text.strip() + "\n")
+
+        self.capture_async(["cert", "list", "--avd", avd], set_certs)
+        self.capture_async(["proxy", "--avd", avd, "status"],
+                           lambda t: self.proxy_status_label.set_label(t.strip() or "Proxy: —"))
+        self.capture_async(["frida", "status", "--avd", avd],
+                           lambda t: self.frida_status_label.set_label(t.strip() or "Frida: —"))
+
+    def open_ca_install_dialog(self) -> None:
+        avd = self._ssl_avd_or_toast()
+        if not avd:
+            return
+        fd = Gtk.FileDialog()
+        fd.set_title("Select a CA certificate (.pem, .crt, .cer, .der)")
+        flt = Gtk.FileFilter()
+        flt.set_name("CA certificates (*.pem, *.crt, *.cer, *.der)")
+        for pat in ("*.pem", "*.PEM", "*.crt", "*.CRT", "*.cer", "*.CER", "*.der", "*.DER"):
+            flt.add_pattern(pat)
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(flt)
+        fd.set_filters(store)
+        fd.set_default_filter(flt)
+
+        def done(dialog, result):
+            try:
+                gfile = dialog.open_finish(result)
+            except GLib.Error:
+                return
+            except Exception:
+                return
+            path = gfile.get_path() if gfile is not None else None
+            if not path:
+                return
+            self.run_cli(["cert", "install", "--avd", avd, path],
+                         label=f"Install CA {os.path.basename(path)}",
+                         on_done=self.refresh_ssl_async)
+
+        fd.open(self, None, done)
+
+    def prompt_ca_fetch(self) -> None:
+        avd = self._ssl_avd_or_toast()
+        if not avd:
+            return
+        self.prompt_entry(
+            "Fetch CA certificate",
+            "URL of the CA certificate. Burp Suite serves its CA at "
+            "http://127.0.0.1:8080/cert (use your Burp proxy port).",
+            "http://127.0.0.1:8080/cert",
+            "Fetch & Install",
+            lambda url: self.run_cli(["cert", "fetch", "--avd", avd, url],
+                                     label="Fetch and install CA certificate",
+                                     on_done=self.refresh_ssl_async)
+            if url else self.toast("Enter a certificate URL"),
+        )
+
+    def ssl_cert_apply(self) -> None:
+        avd = self._ssl_avd_or_toast()
+        if not avd:
+            return
+        self.run_cli(["cert", "apply", "--avd", avd],
+                     label=f"Apply CA certificates on {avd}",
+                     on_done=self.refresh_ssl_async)
+
+    def prompt_ca_remove(self) -> None:
+        avd = self._ssl_avd_or_toast()
+        if not avd:
+            return
+        self.prompt_entry(
+            f"Remove CA certificate(s) from {avd}",
+            "Enter a certificate hash/filename from the list, or 'all' to remove every "
+            "RootEmu custom CA.",
+            "all",
+            "Remove",
+            lambda val: self.run_cli(["cert", "remove", "--avd", avd, val],
+                                     label=f"Remove CA {val}",
+                                     on_done=self.refresh_ssl_async)
+            if val else self.toast("Enter a certificate hash or 'all'"),
+        )
+
+    def ssl_set_proxy(self) -> None:
+        avd = self._ssl_avd_or_toast()
+        if not avd:
+            return
+        val = self.proxy_entry.get_text().strip()
+        if not val:
+            self.toast("Enter a port (e.g. 8080) or HOST:PORT")
+            return
+        self.run_cli(["proxy", "--avd", avd, val],
+                     label=f"Set proxy {val} on {avd}",
+                     on_done=self.refresh_ssl_async)
+
+    def ssl_disable_proxy(self) -> None:
+        avd = self._ssl_avd_or_toast()
+        if not avd:
+            return
+        self.run_cli(["proxy", "--avd", avd, "off"],
+                     label=f"Disable proxy on {avd}",
+                     on_done=self.refresh_ssl_async)
+
+    def ssl_frida_install(self) -> None:
+        avd = self._ssl_avd_or_toast()
+        if not avd:
+            return
+        self.run_cli(["frida", "install", "--avd", avd],
+                     label="Install / start Frida server",
+                     on_done=self.refresh_ssl_async)
+
+    def ssl_frida_stop(self) -> None:
+        avd = self._ssl_avd_or_toast()
+        if not avd:
+            return
+        self.run_cli(["frida", "stop", "--avd", avd],
+                     label="Stop Frida",
+                     on_done=self.refresh_ssl_async)
+
+    def ssl_frida_unpin(self) -> None:
+        avd = self._ssl_avd_or_toast()
+        if not avd:
+            return
+        package = self.frida_pkg_entry.get_text().strip()
+        if not package:
+            self.toast("Enter the target app package name (e.g. com.example.app)")
+            return
+        args = ["frida", "unpin", "--avd", avd, "--background"]
+        if self.frida_attach_check.get_active():
+            args.append("--attach")
+        args.append(package)
+        self.run_cli(args, label=f"Frida unpin {package}",
+                     on_done=self.refresh_ssl_async)
+
     # ---------------------------------------------------------- Diagnostics --
     def _build_diagnostics_page(self) -> Gtk.Widget:
         page, box = self._page_scroller()
@@ -1102,6 +1392,8 @@ class RootEmuWindow(Adw.ApplicationWindow):
             self.stack.set_visible_child_name(key)
         if key == "sdk" and not self.sdk_loaded:
             self.refresh_sdk_async()
+        if key == "ssl":
+            self.refresh_ssl_async()
         if key == "diagnostics" and not self.doctor_loaded:
             self.refresh_doctor_async()
 
@@ -1189,7 +1481,10 @@ class RootEmuWindow(Adw.ApplicationWindow):
                 self.title_widget.set_subtitle("No emulator running")
         self._build_devices()
         self._rebuild_snapshot_dropdown()
+        self._rebuild_ssl_dropdown()
         self._update_cfg_rows()
+        if self.stack.get_visible_child_name() == "ssl":
+            self.refresh_ssl_async()
         return False
 
     def capture_async(self, args: list[str], callback) -> None:

@@ -97,6 +97,7 @@ else
     $SUDO install -Dm755 "$HERE/rootemu-gui" /usr/local/bin/rootemu-gui
     $SUDO install -Dm755 "$HERE/rootfs/su" /usr/local/share/rootemu/rootfs/su
     $SUDO install -Dm755 "$HERE/rootfs/rootemu-sud" /usr/local/share/rootemu/rootfs/rootemu-sud
+    $SUDO install -Dm644 "$HERE/rootfs/ssl-unpin.js" /usr/local/share/rootemu/rootfs/ssl-unpin.js
     for size in 512 256 128 64; do
         $SUDO install -Dm644 "$HERE/packaging/icons/${size}x${size}/rootemu.png" \
             "/usr/local/share/icons/hicolor/${size}x${size}/apps/rootemu.png"

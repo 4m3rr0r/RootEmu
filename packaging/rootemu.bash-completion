@@ -16,7 +16,7 @@ _rootemu() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    local cmds="setup doctor list ls devices create start stop status root rw shell install share network snapshot wipe delete rm sdk gui menu quickstart"
+    local cmds="setup doctor list ls devices create start stop status root rw shell install share network cert proxy frida snapshot wipe delete rm sdk gui menu quickstart"
 
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
@@ -68,6 +68,23 @@ _rootemu() {
                 COMPREPLY=( $(compgen -W "--avd --launch --name --help" -- "$cur") )
             else
                 COMPREPLY=( $(compgen -f -- "$cur") )
+            fi
+            ;;
+        cert)
+            if [ "$COMP_CWORD" -eq 2 ]; then
+                COMPREPLY=( $(compgen -W "install fetch list remove apply" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -f -- "$cur") )
+            fi
+            ;;
+        proxy)
+            COMPREPLY=( $(compgen -W "status off --avd" -- "$cur") )
+            ;;
+        frida)
+            if [ "$COMP_CWORD" -eq 2 ]; then
+                COMPREPLY=( $(compgen -W "install unpin stop status" -- "$cur") )
+            else
+                COMPREPLY=( $(compgen -W "--avd --attach --background --script" -- "$cur") )
             fi
             ;;
     esac

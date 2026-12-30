@@ -1,4 +1,4 @@
-.TH ROOTEMU 1 "2026-12-28" "rootemu 1.5.0" "User Commands"
+.TH ROOTEMU 1 "2026-12-28" "rootemu 1.6.0" "User Commands"
 .SH NAME
 rootemu \- graphical rootable Android emulator manager
 .SH SYNOPSIS
@@ -85,6 +85,23 @@ Copy a folder from the computer into the emulator at
 .TP
 .B network [\fB--avd\fR \fIavd\fR] [on|off|toggle|status]
 Control the emulator network using airplane mode.
+.TP
+.B cert install|fetch|list|apply|remove [\fB--avd\fR \fIavd\fR] [\fIarg\fR...]
+Manage persistent system CA certificates.  \fBinstall\fR imports PEM/DER CA
+certificates (e.g. Burp Suite, mitmproxy); \fBfetch\fR downloads one from an
+HTTP(S) URL such as \fIhttp://127.0.0.1:8080/cert\fR.  Certificates are stored
+in the AVD userdata and injected into the Android 14-17 Conscrypt APEX trust
+store in all mount namespaces, and are re-applied automatically after every
+RootEmu start/quick boot.  \fBlist\fR, \fBapply\fR and \fBremove\fR manage them.
+.TP
+.B proxy [\fB--avd\fR \fIavd\fR] [HOST:PORT|PORT|off|status]
+Set, clear or show the emulator global HTTP proxy.  A bare port maps to
+the host loopback address in the emulator (\fI10.0.2.2:PORT\fR).
+.TP
+.B frida install|unpin|stop|status [\fB--avd\fR \fIavd\fR] [\fIoptions\fR] [\fIpackage\fR]
+Install and start a frida-server matching the host frida version, and run the
+bundled SSL unpinning script (\fIrootfs/ssl-unpin.js\fR) against a package
+with \fBfrida unpin\fR (\fB--attach\fR to attach, \fB--background\fR to detach).
 .TP
 .B snapshot list|save|load|delete [\fIavd\fR] [\fIname\fR]
 Manage quick-boot snapshots.  Snapshots capture the full VM state and

@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import lzma
 import os
 import platform
 import re
@@ -23,6 +24,7 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import tempfile
 import subprocess
 import sys
@@ -33,7 +35,7 @@ import zipfile
 from pathlib import Path
 
 APP = "rootemu"
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 DEFAULT_API = "37.2"
 DEFAULT_TAG = "google_apis"
@@ -1345,6 +1347,19 @@ def ensure_app_root(sdk: Path, serial: str, quiet: bool = False) -> bool:
     working = "uid=0" in ((cp.stdout or "") + (cp.stderr or ""))
     if not working and not quiet:
         warn("app root self-test failed (su -c id)")
+    # Re-apply saved CA certificates (Burp/mitmproxy/etc.) from the host AVD folder after
+    # every boot/quick boot.  The host copy survives snapshot rollback and wipes of /data.
+    try:
+        cfg = load_cfg_file()
+        avd_home = resolve_avd_home(None, cfg)
+        running = emulator_map(sdk)
+        avd_name = next((n for n, ser in running.items() if ser == serial), None)
+        if avd_name:
+            store = _host_cert_dir(avd_home, avd_name)
+            if store.exists() and any(store.glob("*.0")):
+                _sync_host_certs_to_device(sdk, serial, avd_home, avd_name, quiet=quiet)
+    except Exception:
+        pass
     return working
 
 
@@ -1631,6 +1646,476 @@ def cmd_rw(args) -> int:
         ok(f"{name}: /system is writable")
         return 0
     fail(f"{name}: remount did not report success")
+    return 1
+
+
+
+CERT_DIR_DEV = "/data/local/tmp/rootemu-certs"
+CERT_STAGE_DEV = "/data/local/tmp/rootemu-cacerts"
+CERT_APPLY_DEV = "/data/local/tmp/rootemu-cert-apply.sh"
+CERT_APPLY_SCRIPT = r"""#!/system/bin/sh
+# RootEmu: rebuild the staged system CA directory from /system + custom CAs,
+# then bind-mount it over the Conscrypt APEX cacerts in all mount namespaces.
+APEX=/apex/com.android.conscrypt/cacerts
+SYS=/system/etc/security/cacerts
+CUSTOM=/data/local/tmp/rootemu-certs
+STAGE=/data/local/tmp/rootemu-cacerts
+CTX=u:object_r:system_security_cacerts_file:s0
+
+mkdir -p "$CUSTOM" "$STAGE" || exit 1
+rm -f "$STAGE"/* 2>/dev/null
+cp "$SYS"/* "$STAGE"/ 2>/dev/null
+for f in "$CUSTOM"/*.0; do
+    [ -f "$f" ] && cp "$f" "$STAGE"/ 2>/dev/null
+done
+chown 0:0 "$STAGE"/* 2>/dev/null
+chmod 644 "$STAGE"/* 2>/dev/null
+chcon "$CTX" "$STAGE"/* 2>/dev/null
+
+n=0
+for d in /proc/[0-9]*; do
+    p=${d#/proc/}
+    [ -e "$d/ns/mnt" ] || continue
+    nsenter --mount="$d/ns/mnt" -- umount "$APEX" 2>/dev/null
+    nsenter --mount="$d/ns/mnt" -- umount "$APEX" 2>/dev/null
+    if nsenter --mount="$d/ns/mnt" -- mount --bind "$STAGE" "$APEX" 2>/dev/null; then
+        n=$((n+1))
+    fi
+done
+ZP="$(pidof zygote64)"
+[ -z "$ZP" ] && ZP="$(pidof zygote)"
+COUNT=0
+if [ -n "$ZP" ]; then
+    COUNT="$(nsenter --mount=/proc/$ZP/ns/mnt -- ls "$APEX" 2>/dev/null | wc -l)"
+fi
+echo "rootemu-cert-apply: namespaces=$n certs=$COUNT"
+"""
+
+
+def _ensure_root_shell(sdk: Path, serial: str) -> None:
+    uid = (adb_shell(sdk, serial, "id", "-u", timeout=10).stdout or "").strip()
+    if uid != "0":
+        if not enable_root(sdk, serial, quiet=True):
+            die("a root shell is required (start a rootable AVD such as rootphone)")
+
+
+def _cert_openssl(args: list[str], timeout: int = 30):
+    return run(["openssl", *args], timeout=timeout)
+
+
+def normalize_ca_cert(path: Path) -> dict:
+    """Normalise a PEM/DER X.509 CA certificate and compute Android's old hash."""
+    if not have("openssl"):
+        die("openssl is required to import CA certificates (sudo apt install openssl)")
+    if not path.is_file():
+        die(f"certificate not found: {path}")
+    cp = _cert_openssl(["x509", "-in", str(path), "-outform", "PEM"])
+    if cp.returncode != 0 or "BEGIN CERTIFICATE" not in (cp.stdout or ""):
+        cp = _cert_openssl(["x509", "-inform", "DER", "-in", str(path), "-outform", "PEM"])
+    if cp.returncode != 0 or "BEGIN CERTIFICATE" not in (cp.stdout or ""):
+        die(f"{path}: not a valid PEM or DER X.509 certificate")
+    pem = cp.stdout if cp.stdout.endswith("\n") else cp.stdout + "\n"
+    with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as tf:
+        tf.write(pem)
+        tmp = Path(tf.name)
+    try:
+        def ossl(*a):
+            r = _cert_openssl(["x509", "-in", str(tmp), "-noout", *a])
+            return (r.stdout or "").strip()
+        h = ossl("-subject_hash_old").splitlines()[0].strip()
+        subject = ossl("-subject").replace("subject=", "").strip()
+        end = ossl("-enddate").replace("notAfter=", "").strip()
+        fp = ossl("-fingerprint", "-sha256").replace("sha256 Fingerprint=", "").replace("SHA256 Fingerprint=", "")
+        fp = fp.replace(":", "").lower().strip()
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+    return {"hash": h, "pem": pem, "subject": subject, "not_after": end,
+            "fingerprint": fp, "name": path.name}
+
+
+def _push_cert_apply_script(sdk: Path, serial: str) -> bool:
+    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as tf:
+        tf.write(CERT_APPLY_SCRIPT)
+        tmp = Path(tf.name)
+    try:
+        cp = adb_cmd(sdk, "push", str(tmp), CERT_APPLY_DEV, serial=serial, timeout=30)
+        if cp.returncode != 0:
+            return False
+        adb_shell(sdk, serial, f"chmod 755 {CERT_APPLY_DEV}", timeout=10)
+        return True
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _apply_custom_certs(sdk: Path, serial: str, quiet: bool = False) -> bool:
+    if not _push_cert_apply_script(sdk, serial):
+        if not quiet:
+            warn("could not push certificate apply script")
+        return False
+    cp = adb_shell(sdk, serial, f"sh {CERT_APPLY_DEV}", timeout=150)
+    out = ((cp.stdout or "") + (cp.stderr or "")).strip()
+    ok_apply = cp.returncode == 0 and "rootemu-cert-apply:" in out
+    if not quiet:
+        for line in out.splitlines():
+            if line.strip():
+                print("  " + line.strip())
+    if not ok_apply and not quiet:
+        warn("certificate injection into app namespaces failed")
+    return ok_apply
+
+
+def _host_cert_dir(avd_home: Path, avd: str) -> Path:
+    """Per-AVD host-side store for custom CA certificates (survives snapshots/reboots)."""
+    return avd_dir(avd_home, avd) / "rootemu-certs"
+
+
+def _sync_host_certs_to_device(sdk: Path, serial: str, avd_home: Path, avd: str,
+                               quiet: bool = False) -> bool:
+    store = _host_cert_dir(avd_home, avd)
+    store.mkdir(parents=True, exist_ok=True)
+    names = sorted(p.name for p in store.glob("*.0") if p.is_file())
+    adb_shell(sdk, serial, f"mkdir -p {CERT_DIR_DEV}; rm -f {CERT_DIR_DEV}/*.0", timeout=15)
+    for fname in names:
+        cp = adb_cmd(sdk, "push", str(store / fname), f"{CERT_DIR_DEV}/{fname}",
+                     serial=serial, timeout=60)
+        if cp.returncode != 0:
+            if not quiet:
+                fail(f"could not push {fname} to the emulator")
+            return False
+        adb_shell(sdk, serial, f"chmod 644 {CERT_DIR_DEV}/{fname}", timeout=10)
+    return _apply_custom_certs(sdk, serial, quiet=quiet)
+
+
+def _app_cert_files(sdk: Path, serial: str) -> set[str]:
+    cmd = ("Z=$(pidof zygote64); [ -z \"$Z\" ] && Z=$(pidof zygote); "
+           "[ -n \"$Z\" ] && nsenter --mount=/proc/$Z/ns/mnt -- "
+           "ls /apex/com.android.conscrypt/cacerts 2>/dev/null")
+    cp = adb_shell(sdk, serial, cmd, timeout=20)
+    return {ln.strip() for ln in (cp.stdout or "").splitlines() if ln.strip().endswith(".0")}
+
+
+def _install_ca_files(sdk: Path, serial: str, avd_home: Path, avd: str,
+                      files: list[Path], quiet: bool = False) -> bool:
+    _ensure_root_shell(sdk, serial)
+    adb_shell(sdk, serial, "setenforce 0", timeout=10)
+    store = _host_cert_dir(avd_home, avd)
+    store.mkdir(parents=True, exist_ok=True)
+    installed: list[dict] = []
+    for f in files:
+        meta = normalize_ca_cert(f)
+        (store / f"{meta['hash']}.0").write_text(meta["pem"])
+        installed.append(meta)
+        if not quiet:
+            ok(f"installed CA {meta['hash']}.0 — {meta['subject']}")
+    if not quiet:
+        info("injecting system CA store into app namespaces (Android 14-17 Conscrypt APEX) ...")
+    applied = _sync_host_certs_to_device(sdk, serial, avd_home, avd, quiet=quiet)
+    app_files = _app_cert_files(sdk, serial)
+    missing = [m["hash"] for m in installed if f"{m['hash']}.0" not in app_files]
+    if not quiet:
+        if applied and not missing:
+            ok("CA trust store active — force-stop and relaunch the target app")
+            print("  Tip: Burp/mitmproxy proxy on host: rootemu proxy --avd <avd> 8080")
+        elif missing:
+            warn("certificate applied but missing in app namespace: " + ", ".join(missing))
+    return applied and not missing
+
+
+def _fetch_ca_cert(url: str) -> Path:
+    if not re.match(r"^https?://", url):
+        url = "http://" + url
+    info(f"fetching certificate from {url} ...")
+    ctx = ssl._create_unverified_context()
+    req = urllib.request.Request(url, headers={"User-Agent": "RootEmu"})
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
+            data = r.read()
+    except Exception as exc:
+        die(f"could not fetch {url}: {exc}")
+    suffix = ".pem" if b"BEGIN CERTIFICATE" in data else ".der"
+    with tempfile.NamedTemporaryFile("wb", suffix=suffix, delete=False) as tf:
+        tf.write(data)
+        return Path(tf.name)
+
+
+def cmd_cert(args) -> int:
+    """Manage persistent system CA certificates (Burp Suite, mitmproxy, etc.)."""
+    sdk, avd_home = require_sdk(args)
+    name, serial = resolve_serial(sdk, args.avd)
+    sub = args.cert_cmd
+    store = _host_cert_dir(avd_home, name)
+    if sub == "install":
+        if not args.files:
+            die("give at least one CA certificate file (.pem, .crt, .cer or .der)")
+        files = [Path(x).expanduser() for x in args.files]
+        return 0 if _install_ca_files(sdk, serial, avd_home, name, files) else 1
+    if sub == "fetch":
+        tmp = _fetch_ca_cert(args.url)
+        try:
+            return 0 if _install_ca_files(sdk, serial, avd_home, name, [tmp]) else 1
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    if sub == "list":
+        _ensure_root_shell(sdk, serial)
+        certs = sorted(p for p in store.glob("*.0") if p.is_file()) if store.exists() else []
+        if not certs:
+            print(f"{name}: no custom CA certificates installed")
+            return 0
+        app_files = _app_cert_files(sdk, serial)
+        print(f"  {'HASH':<12} {'APPLIED':<8} {'EXPIRES':<26} SUBJECT")
+        for p in certs:
+            meta = normalize_ca_cert(p)
+            applied = "yes" if p.name in app_files else "no"
+            print(f"  {meta['hash']:<12} {applied:<8} {meta['not_after']:<26} {meta['subject']}")
+        return 0
+    if sub == "remove":
+        _ensure_root_shell(sdk, serial)
+        names = sorted(p.name for p in store.glob("*.0") if p.is_file()) if store.exists() else []
+        if not names:
+            info("no custom CA certificates installed")
+            return 0
+        targets: list[str] = []
+        if any(x.lower() in ("all", "*") for x in args.names):
+            targets = names
+        else:
+            for arg in args.names:
+                key = arg[:-2] if arg.endswith(".0") else arg
+                match = [n for n in names if n[:-2] == key or n == arg]
+                if not match:
+                    warn(f"no custom CA certificate matching '{arg}' (try: rootemu cert list)")
+                targets += match
+        if not targets:
+            return 1
+        for fname in sorted(set(targets)):
+            try:
+                (store / fname).unlink()
+            except OSError:
+                pass
+            ok(f"removed CA {fname}")
+        applied = _sync_host_certs_to_device(sdk, serial, avd_home, name, quiet=False)
+        return 0 if applied else 1
+    if sub == "apply":
+        _ensure_root_shell(sdk, serial)
+        adb_shell(sdk, serial, "setenforce 0", timeout=10)
+        return 0 if _sync_host_certs_to_device(sdk, serial, avd_home, name) else 1
+    return 1
+
+
+def cmd_proxy(args) -> int:
+    """Set, clear or show the emulator global HTTP proxy."""
+    sdk, _ = require_sdk(args)
+    name, serial = resolve_serial(sdk, args.avd)
+    target = (args.target or "status").strip()
+    if target == "status":
+        cp = adb_shell(sdk, serial, "settings get global http_proxy", timeout=10)
+        val = (cp.stdout or "").strip()
+        print(f"{name}: http_proxy={val if val and val != ':0' and val != 'null' else 'off'}")
+        return 0
+    if target.lower() in ("off", "clear", "none", "disable"):
+        adb_shell(sdk, serial, "settings put global http_proxy :0", timeout=10)
+        ok(f"{name}: global HTTP proxy disabled")
+        return 0
+    if target.isdigit():
+        target = f"10.0.2.2:{target}"
+    if not re.match(r"^[A-Za-z0-9._-]+:\d{1,5}$", target):
+        die("use HOST:PORT, a port number (-> 10.0.2.2:PORT), off or status")
+    adb_shell(sdk, serial, f"settings put global http_proxy {target}", timeout=10)
+    cp = adb_shell(sdk, serial, "settings get global http_proxy", timeout=10)
+    ok(f"{name}: global HTTP proxy -> {(cp.stdout or '').strip() or target}")
+    print("  In the Android emulator the host computer's localhost is 10.0.2.2")
+    return 0
+
+
+def find_frida_cli() -> str | None:
+    env = os.environ.get("ROOTEMU_FRIDA")
+    candidates: list[str] = []
+    if env:
+        candidates.append(env)
+    w = shutil.which("frida")
+    if w:
+        candidates.append(w)
+    candidates += [str(Path.home() / ".local/bin/frida"),
+                   str(Path.home() / ".local/share/rootemu/frida-venv/bin/frida")]
+    for c in candidates:
+        try:
+            if Path(c).is_file() and os.access(c, os.X_OK):
+                return c
+        except OSError:
+            continue
+    return None
+
+
+def ensure_frida_cli(quiet: bool = False) -> str:
+    cli = find_frida_cli()
+    if cli:
+        return cli
+    venv = Path.home() / ".local/share/rootemu/frida-venv"
+    if not (venv / "bin" / "frida").exists():
+        if not quiet:
+            info("installing frida-tools into ~/.local/share/rootemu/frida-venv ...")
+        cp = run([sys.executable, "-m", "venv", str(venv)], timeout=180)
+        if cp.returncode != 0:
+            die("could not create frida venv (install python3-venv or frida-tools)")
+        cp = run([str(venv / "bin" / "pip"), "install", "-q", "--upgrade", "frida-tools"],
+                 timeout=600)
+        if cp.returncode != 0:
+            die("pip install frida-tools failed:\n" + ((cp.stderr or cp.stdout or "").strip()))
+    cli = str(venv / "bin" / "frida")
+    if not Path(cli).exists():
+        die("frida-tools installation failed")
+    return cli
+
+
+def _frida_env(cli: str) -> dict:
+    env = os.environ.copy()
+    bin_dir = str(Path(cli).parent)
+    env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def _device_abi(sdk: Path, serial: str) -> str:
+    cp = adb_shell(sdk, serial, "getprop ro.product.cpu.abi", timeout=10)
+    abi = (cp.stdout or "").strip()
+    return {"x86_64": "x86_64", "arm64-v8a": "arm64",
+            "armeabi-v7a": "arm", "x86": "x86"}.get(abi, abi)
+
+
+def _ensure_frida_server(sdk: Path, serial: str, quiet: bool = False) -> str:
+    _ensure_root_shell(sdk, serial)
+    cli = ensure_frida_cli(quiet=quiet)
+    env = _frida_env(cli)
+    cp = run([cli, "--version"], env=env, timeout=30)
+    ver = ((cp.stdout or "").strip().splitlines() or [""])[0].strip()
+    if not ver:
+        die("could not determine host frida version")
+    abi = _device_abi(sdk, serial)
+    if abi not in ("x86_64", "arm64", "arm", "x86"):
+        die(f"unsupported device ABI for frida-server: {abi}")
+    cpv = adb_shell(sdk, serial, "cat /data/local/tmp/.frida-server-version 2>/dev/null", timeout=10)
+    cpp = adb_shell(sdk, serial, "pidof frida-server", timeout=10)
+    if (cpv.stdout or "").strip() == ver and (cpp.stdout or "").strip():
+        return ver
+    cache_dir = STATE_DIR / "frida"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    local = cache_dir / f"frida-server-{ver}-android-{abi}"
+    if not local.exists():
+        if not quiet:
+            info(f"downloading frida-server {ver} (android-{abi}) ...")
+        url = (f"https://github.com/frida/frida/releases/download/{ver}/"
+               f"frida-server-{ver}-android-{abi}.xz")
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "RootEmu"})
+            with urllib.request.urlopen(req, timeout=300) as r:
+                data = r.read()
+            local.write_bytes(lzma.decompress(data))
+            local.chmod(0o755)
+        except Exception as exc:
+            die(f"could not download frida-server {ver}: {exc}")
+    cp = adb_cmd(sdk, "push", str(local), "/data/local/tmp/frida-server",
+                 serial=serial, timeout=180)
+    if cp.returncode != 0:
+        die("could not push frida-server: " + ((cp.stderr or cp.stdout or "").strip()))
+    adb_shell(
+        sdk, serial,
+        "chmod 755 /data/local/tmp/frida-server; "
+        "echo " + shlex.quote(ver) + " > /data/local/tmp/.frida-server-version; "
+        "killall frida-server 2>/dev/null; "
+        "nohup /data/local/tmp/frida-server </dev/null >/data/local/tmp/frida-server.log 2>&1 &",
+        timeout=20,
+    )
+    time.sleep(2)
+    cpp = adb_shell(sdk, serial, "pidof frida-server", timeout=10)
+    if not (cpp.stdout or "").strip():
+        log = adb_shell(sdk, serial, "tail -20 /data/local/tmp/frida-server.log 2>/dev/null",
+                        timeout=10).stdout or ""
+        die("frida-server did not stay running" + (f":\n{log}" if log.strip() else ""))
+    if not quiet:
+        ok(f"frida-server {ver} ready (android-{abi})")
+    return ver
+
+
+def _frida_bundled_script() -> Path | None:
+    rd = find_rootfs_dir()
+    if rd is None:
+        return None
+    p = rd / "ssl-unpin.js"
+    return p if p.exists() else None
+
+
+def cmd_frida(args) -> int:
+    """Install frida-server and run the bundled SSL pinning bypass script."""
+    sdk, _ = require_sdk(args)
+    name, serial = resolve_serial(sdk, args.avd)
+    sub = args.frida_cmd
+    if sub == "install":
+        ver = _ensure_frida_server(sdk, serial, quiet=False)
+        print(f"  frida-server {ver} running on {name} ({serial})")
+        return 0
+    if sub == "status":
+        _ensure_root_shell(sdk, serial)
+        cp = adb_shell(sdk, serial,
+                       "echo ver=$(cat /data/local/tmp/.frida-server-version 2>/dev/null); "
+                       "echo pid=$(pidof frida-server)", timeout=10)
+        print(f"{name} ({serial}): " + " ".join((cp.stdout or "").split()))
+        return 0
+    if sub == "stop":
+        stopped = 0
+        for pidf in STATE_DIR.glob("frida-*.pid"):
+            try:
+                pid = int(pidf.read_text().strip())
+                os.killpg(pid, signal.SIGTERM)
+                stopped += 1
+            except Exception:
+                pass
+            try:
+                pidf.unlink()
+            except OSError:
+                pass
+        adb_shell(sdk, serial, "killall frida-server 2>/dev/null", timeout=10)
+        ok(f"{name}: stopped {stopped} unpinning session(s) and frida-server")
+        return 0
+    if sub == "unpin":
+        package = args.package.strip()
+        if not re.match(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$", package):
+            die("give an Android package name, e.g. com.example.app")
+        cli = ensure_frida_cli(quiet=False)
+        env = _frida_env(cli)
+        _ensure_frida_server(sdk, serial, quiet=False)
+        script = Path(args.script).expanduser() if args.script else _frida_bundled_script()
+        if script is None or not script.is_file():
+            die("SSL unpinning script not found (rootfs/ssl-unpin.js)")
+        cmd = [cli, "-U"]
+        if args.attach:
+            cmd += ["-N", package]
+        else:
+            cmd += ["-f", package]
+        cmd += ["-l", str(script), "-q", "-t", "inf"]
+        if args.background:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            log = STATE_DIR / f"frida-{package}.log"
+            fh = open(log, "wb")
+            proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=fh, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+            (STATE_DIR / f"frida-{package}.pid").write_text(str(proc.pid) + "\n")
+            ok(f"Frida unpinning started in background for {package} (pid {proc.pid})")
+            print(f"  log : {log}")
+            print("  stop: rootemu frida stop")
+            return 0
+        info(f"running Frida unpinning for {package} (Ctrl-C to stop) ...")
+        try:
+            return subprocess.run(cmd, env=env).returncode
+        except KeyboardInterrupt:
+            return 130
     return 1
 
 
@@ -2484,6 +2969,52 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--avd", help="AVD name (default: the only running emulator)")
     sp.add_argument("state", nargs="?", default="status", choices=["on", "off", "status", "toggle"])
     sp.set_defaults(func=cmd_network)
+
+    sp = sub.add_parser("cert", aliases=["ca"], help="install/manage persistent system CA certificates (Burp, mitmproxy, ...)")
+    csub = sp.add_subparsers(dest="cert_cmd", required=True)
+    q = csub.add_parser("install", help="install PEM/DER CA certificate(s) as system CA certificates")
+    q.add_argument("--avd", help="AVD name (default: the only running emulator)")
+    q.add_argument("files", nargs="+", metavar="FILE")
+    q.set_defaults(func=cmd_cert)
+    q = csub.add_parser("fetch", help="download a CA certificate from an HTTP(S) URL and install it (e.g. Burp http://127.0.0.1:8080/cert)")
+    q.add_argument("--avd", help="AVD name (default: the only running emulator)")
+    q.add_argument("url")
+    q.set_defaults(func=cmd_cert)
+    q = csub.add_parser("list", help="list installed custom CA certificates")
+    q.add_argument("--avd", help="AVD name (default: the only running emulator)")
+    q.set_defaults(func=cmd_cert)
+    q = csub.add_parser("remove", help="remove custom CA certificate(s) (hash, filename or 'all')")
+    q.add_argument("--avd", help="AVD name (default: the only running emulator)")
+    q.add_argument("names", nargs="+")
+    q.set_defaults(func=cmd_cert)
+    q = csub.add_parser("apply", help="re-apply custom CA certificates to app namespaces (automatic after reboot)")
+    q.add_argument("--avd", help="AVD name (default: the only running emulator)")
+    q.set_defaults(func=cmd_cert)
+
+    sp = sub.add_parser("proxy", help="set/clear/status the emulator global HTTP proxy (Burp, mitmproxy)")
+    sp.add_argument("--avd", help="AVD name (default: the only running emulator)")
+    sp.add_argument("target", nargs="?", default="status",
+                    help="HOST:PORT, PORT (-> 10.0.2.2:PORT), off, status")
+    sp.set_defaults(func=cmd_proxy)
+
+    sp = sub.add_parser("frida", help="Frida server + bundled SSL pinning bypass helpers")
+    fsub = sp.add_subparsers(dest="frida_cmd", required=True)
+    q = fsub.add_parser("install", help="download and start frida-server matching the host frida version")
+    q.add_argument("--avd", help="AVD name (default: the only running emulator)")
+    q.set_defaults(func=cmd_frida)
+    q = fsub.add_parser("unpin", help="spawn/attach an app with the bundled SSL unpinning script")
+    q.add_argument("--avd", help="AVD name (default: the only running emulator)")
+    q.add_argument("--attach", action="store_true", help="attach to a running app instead of spawning it")
+    q.add_argument("--script", help="custom Frida script (default: bundled rootfs/ssl-unpin.js)")
+    q.add_argument("--background", action="store_true", help="run Frida in the background and return")
+    q.add_argument("package", help="Android package name, e.g. com.example.app")
+    q.set_defaults(func=cmd_frida)
+    q = fsub.add_parser("stop", help="stop background Frida unpinning sessions and frida-server")
+    q.add_argument("--avd", help="AVD name (default: the only running emulator)")
+    q.set_defaults(func=cmd_frida)
+    q = fsub.add_parser("status", help="show frida-server version and PID")
+    q.add_argument("--avd", help="AVD name (default: the only running emulator)")
+    q.set_defaults(func=cmd_frida)
 
     sp = sub.add_parser("menu", help="interactive Device Manager menu (like Android Studio's AVD Manager)")
     sp.set_defaults(func=cmd_menu)

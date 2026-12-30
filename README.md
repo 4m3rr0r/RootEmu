@@ -33,6 +33,7 @@ RootEmu packages the official Google Android Emulator stack (Android SDK command
 | **AVD manager** | Create AVDs with any Pixel/tablet profile (`pixel_10`, `pixel_10_pro`, `medium_phone`, …), choose API level, image type (`google_apis`, `default`, `google_apis_playstore`), RAM, CPU cores, data-partition size and GPU mode. List shows Android version, image, device, RAM, CPU, resolution, rootable flag, disk usage and running state. |
 | **App install & file sharing** | Install `.apk`, `.xapk`, `.apks`, `.apkm`, `.zip` archives or split-APK folders with `rootemu install [--launch]`; in the GUI use **Install APK** or simply **drag an APK onto the window**. `rootemu share HOST_DIR` copies a host folder into `/sdcard/Computer/<name>`; in the GUI use **Share Folder** or drag a folder onto the window. |
 | **Network toggle** | Turn the emulator network on/off (airplane mode) from the GUI device card (**Network: On/Off**) or `rootemu network on|off|toggle|status`. |
+| **SSL interception & pinning bypass** | **SSL / Pinning** GUI page + CLI: install Burp Suite / mitmproxy / Charles CA certificates as **system CAs** (PEM/CRT/DER or fetch from `http://127.0.0.1:8080/cert`), persisted and automatically re-injected into Android 14–17's Conscrypt APEX certificate store after every boot/quick boot; set the global HTTP proxy (`rootemu proxy`); install `frida-server` and run a bundled SSL unpinning script for apps with certificate pinning (`rootemu frida unpin`). |
 | **SDK manager** | `rootemu sdk list/install/update/licenses` wrapping `sdkmanager`, plus aliases like `image-37.2`. |
 | **Multi-emulator** | Automatically picks the next free port (`5554`, `5556`, …) and targets the right ADB serial. |
 | **Headless / CI mode** | `--headless` (software GPU by default) with `--no-wait`, or `--foreground`. |
@@ -91,12 +92,12 @@ cd RootEmu
 
 Prebuilt packages are published on the **[Releases page](https://github.com/4m3rr0r/RootEmu/releases)**. Download the latest `rootemu_<version>_all.deb` and its `.sha256` checksum, then install with `sudo apt-get install -y ./rootemu_<version>_all.deb`.
 
-Pushing a version tag such as `v1.5.0` triggers the `.github/workflows/release.yml` workflow, which builds the `.deb`, generates its SHA-256 checksum and creates a GitHub Release automatically.
+Pushing a version tag such as `v1.6.0` triggers the `.github/workflows/release.yml` workflow, which builds the `.deb`, generates its SHA-256 checksum and creates a GitHub Release automatically.
 
 ### Option B — install the prebuilt `.deb`
 
 ```bash
-sudo apt-get install -y ./dist/rootemu_1.5.0_all.deb   # or the .deb from Releases
+sudo apt-get install -y ./dist/rootemu_1.6.0_all.deb   # or the .deb from Releases
 rootemu setup        # as your normal user, NOT sudo
 ```
 
@@ -113,7 +114,7 @@ Or click **RootEmu Device Manager** in your applications menu / on your Desktop 
 
 `rootemu setup` is safe to re-run: it detects the SDK (via `--sdk-root`, `ROOTEMU_SDK_ROOT`, `ANDROID_HOME`, an existing `~/.config/android-env.sh`, or `~/Android/Sdk`), skips installed packages and existing AVDs, and only downloads what is missing.
 
-> **Renamed from FastDroid:** RootEmu 1.5.0 is the new name. The `.deb` replaces the old `fastdroid` package, and the first launch migrates `~/.config/fastdroid` and `~/.local/state/fastdroid` automatically and removes the old desktop shortcut.
+> **Renamed from FastDroid:** RootEmu 1.6.0 is the new name. The `.deb` replaces the old `fastdroid` package, and the first launch migrates `~/.config/fastdroid` and `~/.local/state/fastdroid` automatically and removes the old desktop shortcut.
 
 ---
 
@@ -127,6 +128,7 @@ The GUI drives the same RootEmu engine and config as the CLI, so devices created
 | **Snapshots** | Pick an AVD, **Save Snapshot** while it is running, **Load** a snapshot into a running device, **Boot with this snapshot** when stopped, or **Delete** snapshots (with confirmation). Default quick-boot snapshots and on-disk snapshots are listed with size and date. |
 | **SDK Packages** | Installed package list, **Refresh**, **Update platform-tools + emulator**, **Accept licenses**, **Show available Android 37 images**, **Run Setup / Repair**, and an install box accepting aliases like `image-37.2`. |
 | **Diagnostics** | Shows SDK root, AVD home, default AVD and config file, plus a full `rootemu doctor` report (KVM, Vulkan GPU, Java, RAM, SDK tools, emulator acceleration, image) with **Copy Report** and **Run Setup / Repair**. |
+| **SSL / Pinning** | Manage system CA certificates (Install CA Certificate, Fetch from URL, Apply now, Remove CA), set/disable the global HTTP proxy (port `8080` maps to host `10.0.2.2:8080`), and install/start Frida or run background SSL unpinning for a target package. |
 | **Activity** | Live streamed output of every command started from the GUI (start, stop, root, rw, snapshot, SDK, setup) with a task spinner, **Copy** and **Clear**. |
 
 ![RootEmu Snapshots page](docs/screenshot-snapshots.png)
@@ -185,6 +187,11 @@ rootemu shell [--avd AVD] [COMMAND...]
 rootemu install [--avd AVD] [--launch] FILE...   # APK/XAPK/APKS/APKM/ZIP/folder
 rootemu share [--avd AVD] [--name NAME] HOST_DIR # -> /sdcard/Computer/NAME
 rootemu network [--avd AVD] [on|off|toggle|status]
+rootemu cert install [--avd AVD] FILE...       # PEM/DER -> persistent system CA
+rootemu cert fetch [--avd AVD] URL             # e.g. http://127.0.0.1:8080/cert
+rootemu cert list|apply|remove [--avd AVD] [NAME|all]
+rootemu proxy [--avd AVD] [HOST:PORT|PORT|off|status]
+rootemu frida install|status|stop|unpin [--avd AVD] [--attach] [--background] PACKAGE
 rootemu snapshot list [AVD]
 rootemu snapshot save AVD NAME
 rootemu snapshot load AVD NAME
@@ -240,7 +247,41 @@ adb shell chcon u:object_r:system_file:s0 /system/etc/security/cacerts/$hash.0
 rootemu stop rootphone && rootemu start rootphone --writable-system
 ```
 
-### Frida server
+### SSL interception & pinning bypass (Burp Suite / mitmproxy)
+
+RootEmu automates the whole Android 14–17 workflow — the Conscrypt APEX certificate store, namespace injection, proxy and Frida unpinning:
+
+```bash
+# 1. Install your proxy CA as a system CA (persists across reboot and quick boot)
+rootemu cert install --avd rootphone ~/Downloads/burp-ca.der
+#    or fetch it directly from Burp:  rootemu cert fetch --avd rootphone http://127.0.0.1:8080/cert
+#    mitmproxy:  rootemu cert install --avd rootphone ~/.mitmproxy/mitmproxy-ca-cert.cer
+rootemu cert list --avd rootphone                 # verify it is installed and APPLIED=yes
+
+# 2. Point Android's global HTTP proxy at your host listener
+rootemu proxy --avd rootphone 8080          # -> 10.0.2.2:8080 (host loopback in emulator)
+rootemu proxy --avd rootphone status
+rootemu proxy --avd rootphone off
+
+# 3. Apps that pin certificates: install frida-server and unpin the target
+rootemu frida install --avd rootphone
+rootemu frida unpin --avd rootphone com.example.app             # spawn with unpinning
+rootemu frida unpin --avd rootphone --attach com.example.app    # attach to running app
+rootemu frida stop --avd rootphone
+```
+
+The same controls are on the GUI **SSL / Pinning** page:
+
+![RootEmu SSL / Pinning page](docs/screenshot-ssl.png)
+
+How it works:
+
+- Custom CAs are stored in the AVD userdata (`/data/local/tmp/rootemu-certs/<hash>.0`) and staged with all system CAs into `/data/local/tmp/rootemu-cacerts`; `rootemu cert apply` bind-mounts the staged store over `/apex/com.android.conscrypt/cacerts` in init, Zygote and every running process's mount namespace. Because `/apex` is private/read-only on Android 14+, direct copying to `/system/etc/security/cacerts` alone no longer works.
+- `rootemu start` automatically re-applies saved CAs after every boot and quick-boot restore, so the setup is one-time.
+- **Android 17 caveat:** API 37 apps enforce Certificate Transparency (CT) for system-trusted CAs, so a custom MitM CA can still be rejected by apps targeting API 37 even when it is installed. Use `rootemu frida unpin` (bundled `rootfs/ssl-unpin.js`: SSLContext/TrustManager, OkHttp CertificatePinner, HostnameVerifier, WebView SSL errors, native BoringSSL hooks) for those apps. Hardened apps with custom native TLS or anti-Frida checks may need app-specific scripts (HTTP Toolkit / Medusa / apk-mitm).
+- Use only on devices and apps you are authorized to test.
+
+### Frida server (manual)
 
 ```bash
 rootemu root
@@ -368,7 +409,7 @@ Or manually: `sudo apt remove rootemu` (leaves `~/.config/rootemu`, SDK and AVDs
 python3 -m py_compile rootemu rootemu-gui
 ./rootemu --help
 ./scripts/build_deb.sh
-dpkg-deb -I dist/rootemu_1.5.0_all.deb
+dpkg-deb -I dist/rootemu_1.6.0_all.deb
 desktop-file-validate packaging/rootemu.desktop packaging/rootemu-quick.desktop
 ```
 

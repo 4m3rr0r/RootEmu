@@ -22,6 +22,7 @@ install -Dm755 "$ROOT/rootemu" "$STAGE/usr/bin/rootemu"
 install -Dm755 "$ROOT/rootemu-gui" "$STAGE/usr/bin/rootemu-gui"
 install -Dm755 "$ROOT/rootfs/su" "$STAGE/usr/share/rootemu/rootfs/su"
 install -Dm755 "$ROOT/rootfs/rootemu-sud" "$STAGE/usr/share/rootemu/rootfs/rootemu-sud"
+install -Dm644 "$ROOT/rootfs/ssl-unpin.js" "$STAGE/usr/share/rootemu/rootfs/ssl-unpin.js"
 for size in 512 256 128 64; do
     install -Dm644 "$ROOT/packaging/icons/${size}x${size}/rootemu.png" \
         "$STAGE/usr/share/icons/hicolor/${size}x${size}/apps/rootemu.png"
