@@ -276,7 +276,7 @@ The same controls are on the GUI **SSL / Pinning** page:
 
 How it works:
 
-- Custom CAs are stored in the AVD userdata (`/data/local/tmp/rootemu-certs/<hash>.0`) and staged with all system CAs into `/data/local/tmp/rootemu-cacerts`; `rootemu cert apply` bind-mounts the staged store over `/apex/com.android.conscrypt/cacerts` in init, Zygote and every running process's mount namespace. Because `/apex` is private/read-only on Android 14+, direct copying to `/system/etc/security/cacerts` alone no longer works.
+- Custom CAs are stored in the host AVD folder (`~/.android/avd/<avd>.avd/rootemu-certs/<hash>.0`, so they survive guest snapshot rollback and `/data` wipes) and synced to `/data/local/tmp/rootemu-certs/` on start. They are staged with all system CAs into `/data/local/tmp/rootemu-cacerts`; `rootemu cert apply` bind-mounts the staged store over `/apex/com.android.conscrypt/cacerts` in init, Zygote and every running process's mount namespace. Because `/apex` is private/read-only on Android 14+, direct copying to `/system/etc/security/cacerts` alone no longer works.
 - `rootemu start` automatically re-applies saved CAs after every boot and quick-boot restore, so the setup is one-time.
 - **Android 17 caveat:** API 37 apps enforce Certificate Transparency (CT) for system-trusted CAs, so a custom MitM CA can still be rejected by apps targeting API 37 even when it is installed. Use `rootemu frida unpin` (bundled `rootfs/ssl-unpin.js`: SSLContext/TrustManager, OkHttp CertificatePinner, HostnameVerifier, WebView SSL errors, native BoringSSL hooks) for those apps. Hardened apps with custom native TLS or anti-Frida checks may need app-specific scripts (HTTP Toolkit / Medusa / apk-mitm).
 - Use only on devices and apps you are authorized to test.
